@@ -361,6 +361,30 @@ def write_xyz(
         np.savetxt(f, rec, fmt=ATOM_FMT)
 
 
+_Z = {"H": 1, "C": 6, "O": 8}
+
+
+def write_npz(
+    out_path: Path, species: np.ndarray, positions: np.ndarray, a: float, b: float, c: float
+) -> None:
+    """Binary twin of the .xyz for large systems: positions rounded to the same
+    8 decimals the .xyz text carries (np.round(x, 8) == parsed text, verified
+    bit-for-bit on 1024k), so .npz and .xyz load to identical tensors; plus
+    atomic numbers, cell, pbc. No momenta (MD engines re-draw them). Loads in
+    seconds where a multi-GB text .xyz takes minutes and tens of GB to parse."""
+    numbers = np.zeros(len(species), dtype=np.uint8)
+    for sym, z in _Z.items():
+        numbers[species == sym] = z
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        out_path,
+        positions=np.round(positions, 8),
+        numbers=numbers,
+        cell=np.diag([a, b, c]).astype(np.float64),
+        pbc=np.array([True, True, True]),
+    )
+
+
 def generate_one(
     num_ch4: int,
     box: float,
@@ -368,10 +392,15 @@ def generate_one(
     variant: str,
     seed: int,
     momenta_std: float,
+    fmt: str = "xyz",
 ) -> int:
+    """Write <out_path>.xyz and/or its .npz twin (fmt: xyz | npz | both)."""
     species, positions = build_system(num_ch4, box, box, box, variant, seed)
-    momenta = build_momenta(len(species), seed, momenta_std)
-    write_xyz(out_path, species, positions, momenta, box, box, box)
+    if fmt in ("npz", "both"):
+        write_npz(out_path.with_suffix(".npz"), species, positions, box, box, box)
+    if fmt in ("xyz", "both"):
+        momenta = build_momenta(len(species), seed, momenta_std)
+        write_xyz(out_path.with_suffix(".xyz"), species, positions, momenta, box, box, box)
     return len(species)
 
 
@@ -402,6 +431,13 @@ def main() -> None:
         "--overwrite", action="store_true", help="Regenerate files that already exist"
     )
     p.add_argument("--momenta-std", type=float, default=MOMENTA_STD)
+    p.add_argument(
+        "--format",
+        choices=["xyz", "npz", "both"],
+        default="xyz",
+        help="xyz (default, checksummed text), npz (binary positions/numbers/"
+        "cell; use for multi-million-atom sizes) or both",
+    )
     # single-system mode
     p.add_argument(
         "--single",
@@ -429,7 +465,8 @@ def main() -> None:
             else (SEED_SPLITED if args.variant == "splited" else SEED_CLUSTER)
         )
         n = generate_one(
-            args.num_c, args.box, args.out, args.variant, seed, args.momenta_std
+            args.num_c, args.box, args.out, args.variant, seed, args.momenta_std,
+            args.format,
         )
         print(f"Wrote {args.out}  ({n} atoms)")
         return
@@ -441,14 +478,18 @@ def main() -> None:
         num_ch4, box, expected = _size_params(k)
         for variant in args.variants:
             out_path = out_dir / f"ch4_{k}k_{variant}.xyz"
-            if out_path.exists() and not args.overwrite:
-                print(f"  SKIP (exists): {out_path.name}")
+            exts = {"xyz": [".xyz"], "npz": [".npz"], "both": [".xyz", ".npz"]}
+            targets = [out_path.with_suffix(e) for e in exts[args.format]]
+            if all(t.exists() for t in targets) and not args.overwrite:
+                print(f"  SKIP (exists): {', '.join(t.name for t in targets)}")
                 continue
             seed = SEED_SPLITED if variant == "splited" else SEED_CLUSTER
-            n = generate_one(num_ch4, box, out_path, variant, seed, args.momenta_std)
+            n = generate_one(
+                num_ch4, box, out_path, variant, seed, args.momenta_std, args.format
+            )
             status = "OK" if n == expected else f"WARN expected {expected}"
             print(
-                f"  {out_path.name:28s} {num_ch4:>7d} CH4  box {box:>3g}Å  "
+                f"  {targets[0].stem + '.' + args.format:28s} {num_ch4:>7d} CH4  box {box:>3g}Å  "
                 f"{n:>9d} atoms  [{status}]"
             )
 
