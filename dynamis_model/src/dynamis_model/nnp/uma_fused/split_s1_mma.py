@@ -10,12 +10,12 @@ Epilogue per (q, R): dzp = dz * act'(zp) -> dh, dsg[gate] += dz * zp; per gate g
 dDinv = P (+ ct for m0) after all chunks. FP16 operands, fp32 accumulate, fixed order -> deterministic.
 """
 import ctypes
-import hashlib
 import os
 import subprocess
-import tempfile
 
 import torch
+
+from dynamis_model.nnp.uma_fused.common import nvcc_build
 
 from dynamis_model.nnp.uma_fused.reference import GATE_IDX, M_PERM
 from dynamis_model.nnp.uma_fused.split_s1 import BLK, LB, LB_START, LB_SUMK, M_ROWS, PAIRS, ROFF, s0_wt_lb
@@ -615,34 +615,25 @@ def _lib(dhp=None):
             src = _gen()
         finally:
             DHP, CPR, BUFB = old
-        hsh = hashlib.sha1(src.encode()).hexdigest()[:12]
-        d = os.path.join(tempfile.gettempdir(), f"uma_split_s1_mma_{os.getuid()}")
-        os.makedirs(d, exist_ok=True)
-        so = os.path.join(d, f"s1m_{hsh}.so")
-        if not os.path.exists(so):
-            cu = os.path.join(d, f"s1m_{hsh}.cu")
-            with open(cu, "w") as f:
-                f.write(src)
-            conda = os.environ.get("CONDA_PREFIX", "")
-            inc = ["-I" + os.path.join(conda, "targets", "sbsa-linux", "include")] if conda else []
-            subprocess.check_call(["nvcc", "-O3", "-std=c++17", "-gencode=arch=compute_100a,code=sm_100a", "-shared",
-                                   "-Xcompiler", "-fPIC", "-Xptxas", "-v", *inc, "-o", so + ".tmp", cu],
-                                  stdout=subprocess.DEVNULL, stderr=open(cu + ".log", "w"))
-            try:
-                sass = subprocess.run(["cuobjdump", "-sass", so + ".tmp"], capture_output=True, text=True).stdout
-            except OSError:          # no cuobjdump on PATH: skip the check
-                sass = ""
-            import re as _re
-            bad = [l for l in sass.splitlines() if "LDGSTS" in l and _re.search(r"\+UR\d+", l.split(",")[0]) and _re.search(r"desc\[UR\d*[13579]\]", l)]
-            if bad:
-                raise RuntimeError(f"s1_mma build {so}: ptxas emitted LDGSTS with a uniform smem base + odd desc UR "
-                                   f"(illegal instruction at run time, see NOTES_S1B.md): {bad[0].strip()}")
-            os.replace(so + ".tmp", so)
-        lib = ctypes.CDLL(so)
+        lib = nvcc_build(src, "uma_s1_mma", flags=("-Xptxas", "-v"), check=_check_ldgsts)
         lib.s1m_launch.restype = None
         lib.dds = bool(DDS and (int(CPR_ENV) if CPR_ENV is not None else int(dhp)))
         _LIBS[dhp] = lib
     return _LIBS[dhp]
+
+
+def _check_ldgsts(so):
+    """ptxas may emit LDGSTS with a uniform smem base + odd desc UR: illegal instruction at run time (NOTES_S1B.md)"""
+    import re
+    try:
+        sass = subprocess.run(["cuobjdump", "-sass", so], capture_output=True, text=True).stdout
+    except OSError:          # no cuobjdump on PATH: skip the check
+        return
+    bad = [ln for ln in sass.splitlines() if "LDGSTS" in ln and re.search(r"\+UR\d+", ln.split(",")[0])
+           and re.search(r"desc\[UR\d*[13579]\]", ln)]
+    if bad:
+        raise RuntimeError(f"s1_mma build {so}: ptxas emitted LDGSTS with a uniform smem base + odd desc UR "
+                           f"(illegal instruction at run time, see NOTES_S1B.md): {bad[0].strip()}")
 
 
 def use_dh_perm(s1w):
