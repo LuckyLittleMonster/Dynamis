@@ -62,6 +62,14 @@ def configure_compile_cache() -> str | None:
     (None when DYNAMIS_COMPILE_CACHE=0)."""
     if _DONE[0] is not None:
         return _DONE[0] or None
+    # Inductor's dynamic_scale_rblock compiles a halved-R0_BLOCK variant of some looped reductions and picks
+    # between the two by timing at the first launch in each process; the choice is not cached. When both are
+    # about equally fast (e.g. RMSNorm backward at ~2k atoms) processes pick differently -> different summation
+    # order -> forces differ by ~2.5e-4 across processes. Off by default (part of the FX-graph key, so one
+    # recompile); DYNAMIS_INDUCTOR_SCALE_RBLOCK=1 restores torch's default.
+    import torch._inductor.config as ic
+    if os.environ.get("DYNAMIS_INDUCTOR_SCALE_RBLOCK", "0") != "1" and hasattr(ic, "dynamic_scale_rblock"):
+        ic.dynamic_scale_rblock = False
     if os.environ.get("DYNAMIS_COMPILE_CACHE", "1") == "0":
         _DONE[0] = ""
         return None
