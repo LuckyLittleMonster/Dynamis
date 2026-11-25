@@ -16,7 +16,7 @@ system = sys.argv[1] if len(sys.argv) > 1 else "ch4_2k_splited"
 nsteps = int(sys.argv[2]) if len(sys.argv) > 2 else 200
 from ase.io import read  # noqa: E402
 from dynamis_model.units import EV_PER_A_TO_AMU_A_PER_FS2 as U  # noqa: E402
-from dynamis_integrator.masses import TORCH_MASSES  # noqa: E402
+from dynamis_state import ATOMIC_MASSES as TORCH_MASSES  # noqa: E402
 from fairchem.core import pretrained_mlip  # noqa: E402
 from fairchem.core.datasets.atomic_data import AtomicData  # noqa: E402
 from fairchem.core.units.mlip_unit import InferenceSettings  # noqa: E402

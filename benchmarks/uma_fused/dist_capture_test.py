@@ -85,7 +85,7 @@ def main():
     model = UMAModel("uma-s-1p2", dataset="omol", device=dev.type)
     out_dir = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"dist_cap_{os.getpid()}")
     os.makedirs(out_dir, exist_ok=True)
-    cfg = SimulatorConfig(timestep_fs=0.5, total_steps=1, side_length_angstrom=db.lattice_side(xyz), cutoff_angstrom=6.0,
+    cfg = SimulatorConfig(initial_temperature_K=298.0, timestep_fs=0.5, total_steps=1, side_length_angstrom=db.lattice_side(xyz), cutoff_angstrom=6.0,
                           partition_algorithm="sfc_morton", rebalance_interval=0, traj_interval=0,
                           enable_drift_watchdog=False, output_dir=out_dir)
     sim = Simulator(model, Verlet(dt=0.5), de, cfg, dev)

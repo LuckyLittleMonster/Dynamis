@@ -25,7 +25,7 @@ U = 0.0096485332
 
 
 def main():
-    from dynamis_integrator.masses import TORCH_MASSES
+    from dynamis_state import ATOMIC_MASSES as TORCH_MASSES
     from dynamis_state import TrajectoryReader
 
     for path in sys.argv[1:]:

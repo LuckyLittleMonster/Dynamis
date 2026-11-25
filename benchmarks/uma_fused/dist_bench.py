@@ -130,6 +130,9 @@ def main():
     elif args.settings == "tf32eager":
         settings = InferenceSettings(tf32=True, merge_mole=True, compile=False, activation_checkpointing=False,
                                      external_graph_gen=True)
+    elif args.settings in ("turbo_ac", "tf32eager_ac"):   # NOTES_BIG: fairchem activation checkpointing (64k stock OOMs)
+        settings = InferenceSettings(tf32=True, merge_mole=True, compile=args.settings == "turbo_ac",
+                                     activation_checkpointing=True, external_graph_gen=True)
     else:
         raise ValueError(args.settings)
     model_kw = {}
@@ -140,7 +143,7 @@ def main():
                                 "symm": SymmMemExchanger, "default": None}[args.exchanger],
                      **model_kw)
     out_dir = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"dist_bench_{os.getpid()}")
-    cfg = SimulatorConfig(timestep_fs=0.5, total_steps=1, side_length_angstrom=side, cutoff_angstrom=6.0,
+    cfg = SimulatorConfig(initial_temperature_K=298.0, timestep_fs=0.5, total_steps=1, side_length_angstrom=side, cutoff_angstrom=6.0,
                           partition_algorithm=args.partition, edge_weighted_partition=True, rebalance_interval=0,
                           traj_interval=0, enable_drift_watchdog=False, output_dir=out_dir, backend="nccl")
     os.makedirs(out_dir, exist_ok=True)
@@ -153,12 +156,10 @@ def main():
         _T.set_level(_L.Off)
 
     if rank == 0:
-        print("exchanger classes:", type(model.position_exchanger).__name__, type(model.feature_exchangers[0]).__name__)
+        print("exchanger class:", type(model.exchanger).__name__)
     extimer = ExTimer()
-    extimer.wrap(model.position_exchanger, "pos")
-    extimer.wrap(model.atom_type_exchanger, "type")
-    for i, ex in enumerate(model.feature_exchangers):
-        extimer.wrap(ex, f"feat{i}")
+    # one pooled exchanger since #148: positions, atom types and every feature layer go through model.exchanger
+    extimer.wrap(model.exchanger, "feat")
 
     stats = {}
     orig_predict = model.predict
@@ -307,7 +308,7 @@ def main():
         U.radius_graph_pbc_cuda = timed_wrap(rg0, "radius_graph")
         if gr0 is not None:
             model._graphed = timed_wrap(gr0, "graphed_call")
-            ex0 = {n: getattr(model, n) for n in ("position_exchanger", "atom_type_exchanger")}
+            ex0 = {"exchanger": model.exchanger}
             for n, e_ in ex0.items():
                 e_.feature_push_impl = timed_wrap(e_.feature_push_impl, n[:4] + "_push")
                 e_.feature_push_backward_impl = timed_wrap(e_.feature_push_backward_impl, n[:4] + "_push_bwd")

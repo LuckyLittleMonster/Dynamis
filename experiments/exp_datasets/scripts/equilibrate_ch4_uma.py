@@ -164,7 +164,7 @@ def main():
     from fairchem.core.units.mlip_unit import InferenceSettings
     from dynamis import Simulator, SimulatorConfig
     from dynamis_integrator import Verlet
-    from dynamis_integrator.masses import TORCH_MASSES
+    from dynamis_state import ATOMIC_MASSES as TORCH_MASSES
     from dynamis_model.nnp import UMAModel
     from dynamis_model.units import EV_PER_A_TO_AMU_A_PER_FS2 as U
     from dynamis_state import TorchDistEnv
@@ -175,7 +175,7 @@ def main():
     model = UMAModel("uma-s-1p2", dataset="omol", device="cuda", inference_settings=settings,
                      fused=not args.no_fused, fused_graph=not args.no_fused)
     tde = TorchDistEnv(is_distributed=True, rank=0, world_size=1, init_method=f"tcp://127.0.0.1:{free_port()}")
-    cfg = SimulatorConfig(timestep_fs=args.dt, total_steps=0, side_length_angstrom=L, cutoff_angstrom=6.0,
+    cfg = SimulatorConfig(initial_temperature_K=298.0, timestep_fs=args.dt, total_steps=0, side_length_angstrom=L, cutoff_angstrom=6.0,
                           rebalance_interval=0, traj_interval=0, log_interval=0,
                           output_dir=os.environ.get("TMPDIR", "/tmp") + "/eq_ch4", enable_drift_watchdog=False)
     if args.spin is not None:

@@ -60,7 +60,7 @@ def main():
                      fused=fused, fused_graph=args.model == "fused-graph")
     out_dir = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"dist_md_{os.getpid()}")
     os.makedirs(out_dir, exist_ok=True)
-    cfg = SimulatorConfig(timestep_fs=args.dt, total_steps=args.steps, side_length_angstrom=lattice_side(xyz),
+    cfg = SimulatorConfig(initial_temperature_K=298.0, timestep_fs=args.dt, total_steps=args.steps, side_length_angstrom=lattice_side(xyz),
                           cutoff_angstrom=6.0, partition_algorithm="sfc_morton", edge_weighted_partition=True,
                           rebalance_interval=args.rebalance, traj_interval=0, log_interval=0,
                           enable_drift_watchdog=True, output_dir=out_dir, backend="nccl",

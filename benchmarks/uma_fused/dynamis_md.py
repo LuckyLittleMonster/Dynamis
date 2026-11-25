@@ -48,7 +48,7 @@ def make_sim(model, system, dt, outdir):
     L = float(read(path).cell.array[0, 0])
     tde = TorchDistEnv(is_distributed=True, rank=0, world_size=1, init_method=f"tcp://127.0.0.1:{free_port()}") \
         if not torch.distributed.is_initialized() else TorchDistEnv(is_distributed=True)
-    cfg = SimulatorConfig(timestep_fs=dt, total_steps=0, side_length_angstrom=L, cutoff_angstrom=6.0,
+    cfg = SimulatorConfig(initial_temperature_K=298.0, timestep_fs=dt, total_steps=0, side_length_angstrom=L, cutoff_angstrom=6.0,
                           rebalance_interval=0, traj_interval=0, log_interval=0, output_dir=outdir,
                           enable_drift_watchdog=False)
     sim = Simulator(model, Verlet(dt=dt), tde.dist_env, cfg, tde.device)
@@ -64,7 +64,7 @@ def set_velocities(state, T, seed=1234):
     """Maxwell-Boltzmann velocities at T (A/fs), zero net momentum. The CH4 xyz files carry ASE momenta
     (amu*A/ase_time); Dynamis' TrajectoryReader divides by the mass but not by ase.units.fs -> velocities 10.2x too
     large (Ekin ~36 keV at 2k) -> replaced here."""
-    from dynamis_integrator.masses import TORCH_MASSES
+    from dynamis_state import ATOMIC_MASSES as TORCH_MASSES
     from dynamis_model.units import EV_PER_A_TO_AMU_A_PER_FS2
     mi = state.local_molecular_info
     m = TORCH_MASSES.to(mi.atom_positions.device)[mi.atom_types.reshape(-1).long()].double()
@@ -76,7 +76,7 @@ def set_velocities(state, T, seed=1234):
 
 
 def kinetic_ev(state):
-    from dynamis_integrator.masses import TORCH_MASSES
+    from dynamis_state import ATOMIC_MASSES as TORCH_MASSES
     from dynamis_model.units import EV_PER_A_TO_AMU_A_PER_FS2
     mi = state.local_molecular_info
     m = TORCH_MASSES.to(mi.atom_positions.device)[mi.atom_types.reshape(-1).long()]
