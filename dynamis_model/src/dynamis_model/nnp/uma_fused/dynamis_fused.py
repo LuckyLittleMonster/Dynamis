@@ -152,7 +152,7 @@ def graphed_uma_call(uma, pad=None):
             # re-allocates on every repartition / halo rebuild (UMAModel._buffers_epoch)
             return super()._make_key(data, E_eff, N_eff) + (
                 int(data["num_local"]), getattr(uma, "_buffers_epoch", 0),
-                tuple(getattr(e, "generation", 0) for e in uma.feature_exchangers))
+                tuple(getattr(e, "generation", 0) for e in [uma.exchanger]))
 
         def _pad_nodes(self, data, N_nodes):
             # padding self-loops only on owned rows (every edge target is < num_local after the ghost-target filter):
