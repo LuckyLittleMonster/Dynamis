@@ -26,13 +26,19 @@ that are provably stable, giving a clean two-tier guarantee:
                  * exact signed-permutation rotation matrices (entries -1/0/1),
                    i.e. NO sin/cos/exp/log anywhere on the position path.
 
-  MOMENTA    — identical across **NumPy versions** (legacy RandomState stream is
-               frozen by NEP-19) and across platforms up to the last ULP (the
-               Gaussian polar method calls libm `log`, which is not correctly
-               rounded). This is physically irrelevant: any MD engine re-draws
-               or thermalizes initial velocities. Positions are drawn from a
+  MOMENTA    — Maxwell-Boltzmann at T_K (the header value, default 298 K) with
+               per-atom masses (ASE `MaxwellBoltzmannDistribution` /
+               `thermalize_momenta` + `Stationary`), in ASE units amu*A/t_ase.
+               Identical across **NumPy versions** (the Gaussians come from the
+               legacy RandomState stream, frozen by NEP-19) and across platforms
+               up to the last ULP (the Gaussian polar method calls libm `log`,
+               which is not correctly rounded). Positions are drawn from a
                SEPARATE RNG stream, so this last-bit momenta variance can never
                perturb the (bit-exact) positions.
+               (Before 2026-11-25 the momenta were N(0, 0.5) for every atom,
+               independent of mass: ~1379 K, not the 298 K the header claimed.
+               `fix_ch4_momenta.py` rewrites old files' momenta in place of
+               regenerating them.)
 
 Net effect: you can delete the committed .xyz files and regenerate byte-for-byte
 identical positions anywhere. See scripts/README.md for the full policy.
@@ -50,7 +56,20 @@ Variants
                         NOT a normal-density system, is not part of the pinned
                         dataset, and must not be fed to an energy model. Enable
                         explicitly with `--variants cluster`.
-  mixed    (opt-in)   — both species uniform across the box, interleaved.
+  mixed    (opt-in)   — both species uniform across the box, interleaved on a
+                        shuffled lattice with the 24 exact cube rotations.
+  random   (opt-in)   — "mixed placement": molecules at uniformly random centres
+                        in [0, L)^3 with uniformly random orientations (random
+                        unit quaternions), CH4/O2 interleaved in random order,
+                        rejected (random sequential addition, periodic minimum
+                        image) when any atom lies closer than --min-dist (default
+                        2.2 Å) to an atom of another molecule. Uniform density and
+                        composition, no overlaps; NOT relaxed (equilibrate with
+                        equilibrate_ch4_uma.py). Seeded/deterministic for a given
+                        NumPy (legacy RandomState stream), but rotations use
+                        sqrt/division of Gaussians (libm log in the Gaussian
+                        sampler), so bit-exactness across platforms is NOT
+                        guaranteed as it is for splited.
 
 Usage
 ------------------------------------------------------------------------------
@@ -62,6 +81,9 @@ Usage
 
     # opt in to the extreme imbalance-stress variant (see "Variants" above)
     python 03_generate_ch4.py --variants cluster
+
+    # random mixed placement (uniform density, random orientations, no overlaps)
+    python 03_generate_ch4.py --variants random --sizes 2 16 --out-dir <new dir>
 
     # a single custom system
     python 03_generate_ch4.py --single --num-c 111 --box 30 --variant splited \
@@ -80,8 +102,7 @@ from typing import List, Tuple
 import numpy as np
 
 # ── output schema (unchanged from the original, drop-in compatible) ──────────
-TEMPERATURE = 298.0  # written to header as T_K
-MOMENTA_STD = 0.5  # std of Gaussian momenta components
+TEMPERATURE = 298.0  # default T_K: Maxwell-Boltzmann momenta + header value
 PBC = "T T T"
 ATOM_FMT = "%-2s%14.8f%14.8f%14.8f%14.8f%14.8f%14.8f"
 MOMENTA_STREAM_OFFSET = 1_000_003  # momenta RNG = RandomState(seed + this)
@@ -99,6 +120,14 @@ DEFAULT_VARIANTS = ["splited"]
 CLUSTER_FRACTION = 0.3  # CH4 concentrated in 30% of box linear extent
 SEED_SPLITED = 42
 SEED_CLUSTER = 43
+SEED_RANDOM = 44
+MIN_DIST_RANDOM = 2.2  # Å, min atom-atom distance between different molecules ('random')
+MAX_TRIALS_RANDOM = 100_000  # per molecule, before giving up (box too dense for min_dist)
+
+
+def default_seed(variant: str) -> int:
+    """'splited' 42, 'random' 44, everything else ('cluster', 'mixed') 43 (as before)."""
+    return {"splited": SEED_SPLITED, "random": SEED_RANDOM}.get(variant, SEED_CLUSTER)
 
 
 def _size_params(target_k: int) -> Tuple[int, int, int]:
@@ -234,14 +263,94 @@ def grid_in_range(
     return centers[perm][:n]
 
 
+def _random_rotations(m: int, rng: np.random.RandomState) -> np.ndarray:
+    """(m,3,3) uniformly distributed proper rotations from random unit quaternions."""
+    q = rng.standard_normal((m, 4))
+    q /= np.sqrt((q**2).sum(axis=1, keepdims=True))
+    w, x, y, z = q.T
+    return np.stack(
+        [
+            np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], -1),
+            np.stack([2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], -1),
+            np.stack([2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)], -1),
+        ],
+        axis=1,
+    )
+
+
+def random_placement(
+    is_ch4: np.ndarray,
+    box: Tuple[float, float, float],
+    min_dist: float,
+    rng: np.random.RandomState,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Random sequential addition of rigid CH4 / O2 molecules (order given by
+    `is_ch4`) into the periodic box [0,a)x[0,b)x[0,c): uniform random centre +
+    uniform random orientation per trial; a trial is rejected if any of its atoms
+    is closer than `min_dist` (minimum image) to an already placed atom. Returns
+    (species (N,), positions (N,3) wrapped into [0, L)), molecule-major in the
+    order of `is_ch4`. Uses a cell list (cell >= min_dist) -> O(1) per trial."""
+    ch4_sym, ch4_local = ch4_geometry()
+    o2_sym, o2_local = o2_geometry()
+    L = np.asarray(box, dtype=np.float64)
+    nc = np.maximum((L // min_dist).astype(int), 3)
+    csize = L / nc
+    n_atoms = int(is_ch4.sum()) * 5 + int((~is_ch4).sum()) * 2
+    # generous per-cell capacity: max atoms that fit in a cell with min_dist spacing
+    cap = int(np.ceil(np.prod(csize) / (min_dist**3 * 0.5))) + 8
+    cells = np.full((nc[0], nc[1], nc[2], cap), -1, dtype=np.int64)
+    fill = np.zeros((nc[0], nc[1], nc[2]), dtype=np.int64)
+    pos = np.zeros((n_atoms + 1, 3), dtype=np.float64)
+    pos[n_atoms] = np.nan  # sentinel row for empty slots (-1 index) -> NaN dist -> ignored
+    offs = np.array(list(itertools.product((-1, 0, 1), repeat=3)), dtype=np.int64)  # (27,3)
+    md2 = min_dist * min_dist
+    species: List[str] = []
+    n = 0
+    trials_total = 0
+    for flag in is_ch4:
+        local, sym = (ch4_local, ch4_sym) if flag else (o2_local, o2_sym)
+        for t in range(MAX_TRIALS_RANDOM):
+            centre = rng.uniform(0.0, 1.0, 3) * L
+            R = _random_rotations(1, rng)[0]
+            cand = np.mod(local @ R.T + centre, L)  # (k,3)
+            ci = np.minimum((cand // csize).astype(np.int64), nc - 1)  # (k,3)
+            nb = np.mod(ci[:, None, :] + offs[None], nc)  # (k,27,3)
+            idx = cells[nb[..., 0], nb[..., 1], nb[..., 2]].reshape(len(cand), -1)  # (k,27*cap)
+            d = pos[idx] - cand[:, None, :]
+            d -= L * np.round(d / L)
+            r2 = (d * d).sum(-1)
+            if not (r2 < md2).any():  # NaN (empty slot) compares False
+                break
+        else:
+            raise SystemExit(
+                f"random placement: molecule {len(species)} not placed after "
+                f"{MAX_TRIALS_RANDOM} trials (min_dist {min_dist} too large for this density)"
+            )
+        trials_total += t + 1
+        for a in range(len(cand)):
+            i, j, k = ci[a]
+            if fill[i, j, k] >= cap:
+                raise SystemExit("random placement: cell capacity exceeded (bug)")
+            cells[i, j, k, fill[i, j, k]] = n + a
+            fill[i, j, k] += 1
+        pos[n : n + len(cand)] = cand
+        n += len(cand)
+        species.extend(sym)
+    print(f"    random placement: {len(is_ch4)} molecules, {trials_total} trials "
+          f"({trials_total / len(is_ch4):.2f}/molecule), min_dist {min_dist} Å")
+    return np.array(species), pos[:n]
+
+
 # ── system assembly ──────────────────────────────────────────────────────────
 def build_system(
-    num_ch4: int, a: float, b: float, c: float, variant: str, seed: int
+    num_ch4: int, a: float, b: float, c: float, variant: str, seed: int,
+    min_dist: float = MIN_DIST_RANDOM,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Return (species (N,), positions (N,3)) for one CH4/O2 system.
 
     variant: 'splited' (CH4 x>0, O2 x<0), 'cluster' (CH4 in a corner,
-             O2 uniform) or 'mixed' (both uniform, interleaved).
+             O2 uniform), 'mixed' (both uniform, interleaved on a lattice) or
+             'random' (random centres/orientations, min_dist, in [0, L)^3).
     Uses one RNG stream `seed` for all geometry decisions.
     """
     geom = np.random.RandomState(seed)
@@ -311,17 +420,36 @@ def build_system(
         species = np.array(species_blocks)
         positions = np.vstack(positions_blocks)
 
+    elif variant == "random":
+        is_ch4 = np.zeros(num_ch4 + num_o2, dtype=bool)
+        is_ch4[:num_ch4] = True
+        is_ch4 = is_ch4[geom.permutation(len(is_ch4))]
+        species, positions = random_placement(is_ch4, (a, b, c), min_dist, geom)
+
     else:
         raise SystemExit(f"Unknown variant: {variant}")
 
     return species, positions
 
 
-def build_momenta(num_atoms: int, seed: int, momenta_std: float) -> np.ndarray:
-    """Gaussian momenta from a SEPARATE frozen RNG stream (see module docstring).
-    Independent of the geometry stream, so positions stay bit-exact."""
-    mom = np.random.RandomState(seed + MOMENTA_STREAM_OFFSET)
-    return mom.standard_normal((num_atoms, 3)) * momenta_std
+def build_momenta(species: np.ndarray, seed: int, temperature_K: float) -> np.ndarray:
+    """Maxwell-Boltzmann momenta at `temperature_K` with per-atom masses, centre-of-mass
+    momentum removed (ASE units amu*A/t_ase, what ASE's `momenta` column means).
+    Gaussians come from a SEPARATE frozen RNG stream (see module docstring),
+    independent of the geometry stream, so positions stay bit-exact."""
+    from ase import Atoms
+    from ase.md.velocitydistribution import Stationary
+
+    try:  # ASE >= 3.29 (MaxwellBoltzmannDistribution is a deprecated alias of it)
+        from ase.md.velocitydistribution import thermalize_momenta as _mb
+    except ImportError:
+        from ase.md.velocitydistribution import MaxwellBoltzmannDistribution as _mb
+
+    atoms = Atoms(symbols=list(species))
+    rng = np.random.RandomState(seed + MOMENTA_STREAM_OFFSET)
+    _mb(atoms, temperature_K=temperature_K, rng=rng)
+    Stationary(atoms)
+    return atoms.get_momenta()
 
 
 def write_xyz(
@@ -332,12 +460,13 @@ def write_xyz(
     a: float,
     b: float,
     c: float,
+    temperature_K: float = TEMPERATURE,
 ) -> None:
     n = len(species)
     header = (
         f'Lattice="{a:.1f} 0.0 0.0 0.0 {b:.1f} 0.0 0.0 0.0 {c:.1f}" '
         f"Properties=species:S:1:pos:R:3:momenta:R:3 "
-        f'T_K={TEMPERATURE:g} pbc="{PBC}"'
+        f'T_K={temperature_K:g} pbc="{PBC}"'
     )
     rec = np.empty(
         n,
@@ -391,16 +520,20 @@ def generate_one(
     out_path: Path,
     variant: str,
     seed: int,
-    momenta_std: float,
+    temperature_K: float,
     fmt: str = "xyz",
+    min_dist: float = MIN_DIST_RANDOM,
 ) -> int:
     """Write <out_path>.xyz and/or its .npz twin (fmt: xyz | npz | both)."""
-    species, positions = build_system(num_ch4, box, box, box, variant, seed)
+    species, positions = build_system(num_ch4, box, box, box, variant, seed, min_dist)
     if fmt in ("npz", "both"):
         write_npz(out_path.with_suffix(".npz"), species, positions, box, box, box)
     if fmt in ("xyz", "both"):
-        momenta = build_momenta(len(species), seed, momenta_std)
-        write_xyz(out_path.with_suffix(".xyz"), species, positions, momenta, box, box, box)
+        momenta = build_momenta(species, seed, temperature_K)
+        write_xyz(
+            out_path.with_suffix(".xyz"), species, positions, momenta, box, box, box,
+            temperature_K,
+        )
     return len(species)
 
 
@@ -418,9 +551,16 @@ def main() -> None:
         "--variants",
         nargs="*",
         default=DEFAULT_VARIANTS,
-        choices=["splited", "cluster", "mixed"],
+        choices=["splited", "cluster", "mixed", "random"],
         help="Default: splited (normal density). 'cluster' is an "
-        "opt-in extreme imbalance artifact (overlapping).",
+        "opt-in extreme imbalance artifact (overlapping). 'random' = random "
+        "mixed placement (uniform density, random orientations, --min-dist).",
+    )
+    p.add_argument(
+        "--min-dist",
+        type=float,
+        default=MIN_DIST_RANDOM,
+        help="[random] min atom-atom distance between different molecules, Å",
     )
     p.add_argument(
         "--out-dir",
@@ -430,7 +570,12 @@ def main() -> None:
     p.add_argument(
         "--overwrite", action="store_true", help="Regenerate files that already exist"
     )
-    p.add_argument("--momenta-std", type=float, default=MOMENTA_STD)
+    p.add_argument(
+        "--temperature",
+        type=float,
+        default=TEMPERATURE,
+        help="Maxwell-Boltzmann temperature of the momenta, K (also the header T_K)",
+    )
     p.add_argument(
         "--format",
         choices=["xyz", "npz", "both"],
@@ -449,7 +594,7 @@ def main() -> None:
     p.add_argument(
         "--variant",
         default="splited",
-        choices=["splited", "cluster", "mixed"],
+        choices=["splited", "cluster", "mixed", "random"],
         help="[single]",
     )
     p.add_argument("--out", type=Path, help="[single] output path")
@@ -459,14 +604,10 @@ def main() -> None:
     if args.single:
         if args.num_c is None or args.box is None or args.out is None:
             p.error("--single requires --num-c, --box and --out")
-        seed = (
-            args.seed
-            if args.seed is not None
-            else (SEED_SPLITED if args.variant == "splited" else SEED_CLUSTER)
-        )
+        seed = args.seed if args.seed is not None else default_seed(args.variant)
         n = generate_one(
-            args.num_c, args.box, args.out, args.variant, seed, args.momenta_std,
-            args.format,
+            args.num_c, args.box, args.out, args.variant, seed, args.temperature,
+            args.format, args.min_dist,
         )
         print(f"Wrote {args.out}  ({n} atoms)")
         return
@@ -483,9 +624,10 @@ def main() -> None:
             if all(t.exists() for t in targets) and not args.overwrite:
                 print(f"  SKIP (exists): {', '.join(t.name for t in targets)}")
                 continue
-            seed = SEED_SPLITED if variant == "splited" else SEED_CLUSTER
+            seed = default_seed(variant)
             n = generate_one(
-                num_ch4, box, out_path, variant, seed, args.momenta_std, args.format
+                num_ch4, box, out_path, variant, seed, args.temperature, args.format,
+                args.min_dist,
             )
             status = "OK" if n == expected else f"WARN expected {expected}"
             print(
