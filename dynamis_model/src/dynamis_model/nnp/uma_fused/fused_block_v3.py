@@ -189,8 +189,8 @@ def _graph_state(blk, topo, x, E):
               d=torch.empty(Ep, 81, device=dev, dtype=torch.float32),
               dinv=torch.empty(Ep, 81, device=dev, dtype=torch.float32),
               r=torch.empty(Ep, 1536, device=dev, dtype=torch.float16),
-              dout=torch.empty(x.shape[0], 9, blk.C, device=dev, dtype=torch.float32),
-              pool=torch.cuda.graph_pool_handle())
+              dout=torch.empty(x.shape[0], 9, blk.C, device=dev, dtype=torch.float32))
+    gs["pool"], gs["shared_pool"] = _pool_for(dev, Ep)
     gs["g"] = dict(topo, d=gs["d"], dinv=gs["dinv"], r=gs["r"])
     blk._gs = gs
     return gs
@@ -225,6 +225,48 @@ def _fwd_graph_body(blk, gs, mask_dinv=True):
     return out, sz, sg
 
 
+# NOTES_BIG: one CUDA-graph memory pool shared by every block's forward and backward graph (per device). The graphs are
+# captured in the order they are replayed every predict (fwd 0..L-1, bwd L-1..0) on one stream, outputs a later graph
+# reads (fwd_out / bwd_out) stay referenced -> never reused; only transients (A [Ep,2304], dA, dh, ...) share memory.
+# Per-block pools cost ~L x (A + dA + dh ...): at 64k atoms (Ep 2.36M) ~150 GB of pools -> OOM on a 184 GB GPU.
+# DYNAMIS_UMA_SHARED_POOL: "auto" (default; shared when Ep > 1M packed edges), "1" always, "0" never.
+_SHARED_POOLS = {}
+_SHARED_POOL_MIN_EP = int(os.environ.get("DYNAMIS_UMA_SHARED_POOL_MIN_EP", "1000000"))
+
+
+def _pool_for(dev, Ep):
+    mode = os.environ.get("DYNAMIS_UMA_SHARED_POOL", "auto")
+    if mode == "1" or (mode == "auto" and Ep > _SHARED_POOL_MIN_EP):
+        key = torch.device(dev).index if torch.device(dev).index is not None else torch.cuda.current_device()
+        if key not in _SHARED_POOLS:
+            _SHARED_POOLS[key] = torch.cuda.graph_pool_handle()
+        return _SHARED_POOLS[key], True
+    return torch.cuda.graph_pool_handle(), False
+
+
+def release_inner_graphs(blocks):
+    """NOTES_BIG: drop the per-block cap-mode CUDA graphs (+ their pool) captured by an eager warm-up. Used by
+    GraphedPredict for large systems right before the whole-call capture, which records the kernels directly and never
+    replays these graphs: otherwise the warm-up's inner pool, the allocator cache and the outer pool all hold a copy of
+    the per-layer transients (64k atoms: OOM). The graphs are re-captured lazily if an eager call needs them again."""
+    n = 0
+    for blk in blocks:
+        gs = getattr(blk, "_gs", None)
+        if gs is None:
+            continue
+        for k in ("fwd", "fwd_out", "bwd", "bwd_out"):
+            if gs.pop(k, None) is not None:
+                n += 1
+        if gs.get("shared_pool"):   # a pool whose last graph died cannot be captured into again: fresh handle
+            gs["pool"] = None
+    _SHARED_POOLS.clear()
+    for blk in blocks:
+        gs = getattr(blk, "_gs", None)
+        if gs is not None and gs.get("pool", 0) is None:
+            gs["pool"], gs["shared_pool"] = _pool_for(blk.device, gs["topo"]["slot"].numel())
+    return n
+
+
 def _capture(gs, fn):
     """warm up (compiles / autotunes outside the capture) then capture fn into a CUDA graph"""
     s = torch.cuda.Stream()
@@ -232,6 +274,9 @@ def _capture(gs, fn):
     with torch.cuda.stream(s):
         fn()
     torch.cuda.current_stream().wait_stream(s)
+    if gs.get("shared_pool"):     # NOTES_BIG: hand the warm-up transients back before the pool grows (large systems)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
     cg = torch.cuda.CUDAGraph()
     with torch.cuda.graph(cg, pool=gs["pool"]):
         res = fn()
@@ -387,8 +432,8 @@ def _fwd_cap(blk, x, edge_index, wigner, wigner_inv_env, radial):
                   x32=torch.zeros(cs["N_cap"], *x.shape[1:], device=dev, dtype=torch.float32),
                   d=geo["d"], dinv=geo["dinv"],      # shared by all blocks (fixed addresses per capacity)
                   r=torch.empty(Ep, 1536, device=dev, dtype=torch.float16),
-                  dout=torch.zeros(cs["N_cap"], 9, blk.C, device=dev, dtype=torch.float32),
-                  pool=torch.cuda.graph_pool_handle())
+                  dout=torch.zeros(cs["N_cap"], 9, blk.C, device=dev, dtype=torch.float32))
+        gs["pool"], gs["shared_pool"] = _pool_for(dev, Ep)
         gs["g"] = dict(topo, d=gs["d"], dinv=gs["dinv"], r=gs["r"])
         blk._gs = gs
     pc = topo["pc"]

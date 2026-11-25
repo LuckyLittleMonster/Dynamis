@@ -247,7 +247,7 @@ def k0r_kernel(
                         for bb in cutlass.range_constexpr(PB):
                             srcl = CPL * (p * PB + bb) + l32 // (32 // CPL)
                             sl.append(wi * 32 + srcl)
-                            eel.append(tile * TILE_M + wi * 32 + srcl)
+                            eel.append(cutlass.Int64(tile) * TILE_M + wi * 32 + srcl)   # NOTES_BIG: int64 row (A row = 2304 > 2^31 at Ep > 932k)
                             node = cute.arch.shuffle_sync(nside, srcl)
                             if cutlass.const_expr(probe & 1):
                                 xr.append([cute.local_tile(sR[grp, wi * 32 + srcl, None], (CPL,), (l,)).load()

@@ -463,6 +463,13 @@ class GraphedPredict:
             # warm-up outside capture: dynamo/inductor (re)compile, fused-op topology update + lazy capacity check
             res = self._warmup(static, nw)
             torch.cuda.synchronize()
+            E_ = static.edge_index.shape[1]
+            big = os.environ.get("DYNAMIS_UMA_BIG_CAPTURE", "auto")
+            if big == "1" or (big == "auto" and E_ > V3._SHARED_POOL_MIN_EP):
+                # NOTES_BIG: large systems -- free the warm-up's inner per-block graphs and the allocator cache before
+                # the whole-call capture (else 3 copies of the per-layer transients; 64k atoms OOM on 184 GB)
+                V3.release_inner_graphs(getattr(p.model.module.backbone, "_dynamis_fused", None) or [])
+                torch.cuda.empty_cache()
             T = T[:1] + [time.perf_counter()]
             g, out, t_inst = self._capture(static)
             T.append(time.perf_counter())

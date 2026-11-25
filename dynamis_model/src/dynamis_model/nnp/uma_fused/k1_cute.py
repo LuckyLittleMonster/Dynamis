@@ -274,7 +274,7 @@ def k1c_kernel(mma: cute.TiledMma, mma1: cute.TiledMma, tma_a: cute.CopyAtom, mA
                 f0.release()
                 f1.release()
         for pt in cutlass.range(cid, 0 if PROBE & 32 else npairs, ncl, unroll=1):
-            tile = pt * 2 + v
+            tile = pt * 2 + v   # NOTES_BIG: mG/mZ row offsets below in Int64 (zp row 1152 x Ep > 2^31 at Ep > 1.86M)
             live = tile < num_tiles
             for p in cutlass.range_constexpr(len(PASSES)):
                 rg = PASSES[p][1]
@@ -298,9 +298,9 @@ def k1c_kernel(mma: cute.TiledMma, mma1: cute.TiledMma, tma_a: cute.CopyAtom, mA
                             for hh in cutlass.range_constexpr(SUBW // 8):
                                 cg = (dcol + j * SUBW) // 8 + hh
                                 if cutlass.const_expr(dst == 0):
-                                    cute.autovec_copy(cute.local_tile(o16, (8,), (hh,)), mG[(tile * 32 + cg) * 128 + lane, None])
+                                    cute.autovec_copy(cute.local_tile(o16, (8,), (hh,)), mG[(cutlass.Int64(tile) * 32 + cg) * 128 + lane, None])
                                 else:
-                                    cute.autovec_copy(cute.local_tile(o16, (8,), (hh,)), mZ[(tile * 144 + cg) * 128 + lane, None])
+                                    cute.autovec_copy(cute.local_tile(o16, (8,), (hh,)), mZ[(cutlass.Int64(tile) * 144 + cg) * 128 + lane, None])
                 cute.arch.fence_view_async_tmem_load()
                 with cute.arch.elect_one():
                     full.release()
