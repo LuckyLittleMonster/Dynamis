@@ -1,0 +1,247 @@
+"""GPU tile packing for the fused UMA-s edge block (agent B, NOTES_B.md).
+
+Same algorithm as fused_block.pack_node_tiles (whole target segments into 128-edge tiles with
+<= MAX_SLOTS targets; a tile starts at the next unassigned segment in graph order and is filled
+greedily with the largest segment that still fits from a look-ahead window of `window` segments,
+ties -> the earliest), but on the GPU and with NO host sync:
+
+    perm, slot, tile_nodes, counts = pack_node_tiles_gpu(tgt, tile_cap, window=32)
+
+* tgt: [E] int (edges grouped by target, e.g. radius_graph_pbc_cuda output)
+* tile_cap: capacity in tiles (buffers are sized tile_cap * 128); tiles >= counts[0] are empty
+  padding tiles (perm -1, slot 0, tile_nodes -1) -> with zero Dinv rows they contribute nothing.
+* counts (device int32 [4]): [num_tiles, num_segments, overflow flag (tiles > tile_cap),
+  bad-degree flag (a target with > 128 edges)]. The caller checks the flags lazily (one sync per
+  neighbour-list rebuild at most) and re-packs at a larger capacity if needed.
+
+Kernels (generated CUDA, nvcc + ctypes as split_s1_cu / node_geo_cu):
+  segs   grid over edges: segment starts (tgt[i] != tgt[i-1]) -> compacted via a torch cumsum
+  greedy one CTA: segment lengths staged in shared memory as uint8, warp 0 runs the greedy
+         (window candidates = lanes, max-length pick = __reduce_max_sync), writes per-tile segment ids
+  fill   grid over tile_cap * 128 packed slots: perm / slot / tile_nodes
+"""
+import ctypes
+import hashlib
+import os
+import subprocess
+import tempfile
+
+import torch
+
+MAX_EDGES = 128
+SMEM_SEGS = 160 * 1024   # max segments staged in shared memory (uint8 lengths)
+
+_SRC = r"""
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+// seg_start[k] for k < n (n = counts[1]); seg_start[n] = E
+__global__ void seg_scatter(const int64_t* __restrict__ tgt, const int64_t* __restrict__ csum, int* __restrict__ seg_start,
+                            int* __restrict__ counts, int E) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= E) return;
+  bool st = (i == 0) || (tgt[i] != tgt[i - 1]);
+  if (st) seg_start[csum[i] - 1] = i;
+  if (i == E - 1) { int n = (int)csum[i]; seg_start[n] = E; counts[1] = n; }
+}
+
+// one CTA of 1024 threads; warp 0 runs the greedy
+__global__ void __launch_bounds__(1024) greedy(const int* __restrict__ seg_start, int* __restrict__ tile_seg,
+        int* __restrict__ counts, int tile_cap, int window, int max_slots, int seg_cap) {
+  extern __shared__ uint8_t lens[];
+  const int n = counts[1];
+  if (n > seg_cap) { if (threadIdx.x == 0) { counts[0] = 0; counts[3] = 2; } return; }
+  for (int k = threadIdx.x; k < n; k += blockDim.x) {
+    int l = seg_start[k + 1] - seg_start[k];
+    if (l > 128) { counts[3] = 1; l = 128; }
+    lens[k] = (uint8_t)l;
+  }
+  __syncthreads();
+  if (threadIdx.x >= 32) return;
+  const int lane = threadIdx.x;
+  int head = 0, nt = 0;
+  unsigned long long um = 0;     // bit k: segment head + k already used
+  while (true) {
+    while (head < n && (um & 1ull)) { um >>= 1; ++head; }
+    if (head >= n) break;
+    um |= 1ull;
+    int room = 128 - lens[head];
+    int myseg[8];
+    myseg[0] = head;
+    int ns = 1;
+    if (window < 0) {                // next-fit (no look-ahead): append the following segments while they fit
+      int nx = head + 1;
+      while (ns < max_slots && nx < n && (int)lens[nx] <= room) { room -= lens[nx]; um |= 1ull << (nx - head); myseg[ns++] = nx; ++nx; }
+      if (nt < tile_cap && lane < max_slots) tile_seg[(long)nt * max_slots + lane] = lane < ns ? myseg[lane] : -1;
+      ++nt;
+      um = 0; head = nx;
+      continue;
+    }
+    const int k = 1 + lane;          // window candidate head + k
+    const int ln = (lane < window && head + k < n) ? (int)lens[head + k] : 0;
+    while (ns < max_slots) {
+      const bool ok = ln > 0 && ln <= room && !((um >> k) & 1ull);
+      const unsigned key = ok ? ((unsigned)ln << 8) | (unsigned)(31 - lane) : 0u;
+      const unsigned best = __reduce_max_sync(0xffffffffu, key);
+      if (best == 0u) break;
+      const int bk = 1 + (31 - (int)(best & 0xffu));
+      um |= 1ull << bk;
+      room -= (int)(best >> 8);
+      myseg[ns++] = head + bk;
+    }
+    if (nt < tile_cap && lane < max_slots) tile_seg[(long)nt * max_slots + lane] = lane < ns ? myseg[lane] : -1;
+    ++nt;
+  }
+  if (lane == 0) { counts[0] = nt; counts[2] = nt > tile_cap ? 1 : 0; }
+}
+
+// packed slot p -> perm / slot; slot 0 of each tile also writes tile_nodes
+__global__ void fill(const int* __restrict__ seg_start, const int* __restrict__ tile_seg, const int64_t* __restrict__ tgt,
+                     const int* __restrict__ counts, int64_t* __restrict__ perm, int* __restrict__ slot,
+                     int* __restrict__ tile_nodes, int tile_cap, int max_slots) {
+  long p = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (p >= (long)tile_cap * 128) return;
+  const int t = (int)(p >> 7);
+  int off = (int)(p & 127);
+  const int nt = min(counts[0], tile_cap);
+  int64_t pr = -1; int sl = 0;
+  if (t < nt) {
+    for (int s = 0; s < max_slots; ++s) {
+      const int sg = tile_seg[(long)t * max_slots + s];
+      if (sg < 0) break;
+      const int st = seg_start[sg], l = seg_start[sg + 1] - st;
+      if (off < l) { pr = st + off; sl = s; break; }
+      off -= l;
+    }
+  }
+  perm[p] = pr; slot[p] = sl;
+  if ((p & 127) < max_slots) {
+    const int s = (int)(p & 127);
+    int tn = -1;
+    if (t < nt) { const int sg = tile_seg[(long)t * max_slots + s]; if (sg >= 0) tn = (int)tgt[seg_start[sg]]; }
+    tile_nodes[(long)t * max_slots + s] = tn;
+  }
+}
+
+extern "C" void pack_launch(const int64_t* tgt, const int64_t* csum, int* seg_start, int* tile_seg, int* counts,
+                            int64_t* perm, int* slot, int* tile_nodes, int E, int tile_cap, int window, int max_slots,
+                            int smem, void* stream) {
+  cudaStream_t s = (cudaStream_t)stream;
+  if (E > 0) seg_scatter<<<(E + 255) / 256, 256, 0, s>>>(tgt, csum, seg_start, counts, E);
+  cudaFuncSetAttribute(greedy, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  greedy<<<1, 1024, smem, s>>>(seg_start, tile_seg, counts, tile_cap, window, max_slots, smem);
+  long np = (long)tile_cap * 128;
+  fill<<<(unsigned)((np + 255) / 256), 256, 0, s>>>(seg_start, tile_seg, tgt, counts, perm, slot, tile_nodes,
+                                                      tile_cap, max_slots);
+}
+"""
+
+_LIB = None
+
+
+def _lib():
+    global _LIB
+    if _LIB is None:
+        hsh = hashlib.sha1(_SRC.encode()).hexdigest()[:12]
+        d = os.path.join(tempfile.gettempdir(), f"uma_gpu_pack_{os.getuid()}")
+        os.makedirs(d, exist_ok=True)
+        so = os.path.join(d, f"pack_{hsh}.so")
+        if not os.path.exists(so):
+            cu = os.path.join(d, f"pack_{hsh}.cu")
+            with open(cu, "w") as f:
+                f.write(_SRC)
+            conda = os.environ.get("CONDA_PREFIX", "")
+            inc = ["-I" + os.path.join(conda, "targets", "sbsa-linux", "include")] if conda else []
+            subprocess.check_call(["nvcc", "-O3", "-std=c++17", "-gencode=arch=compute_100a,code=sm_100a", "-shared",
+                                   "-Xcompiler", "-fPIC", *inc, "-o", so + ".tmp", cu],
+                                  stdout=subprocess.DEVNULL, stderr=open(cu + ".log", "w"))
+            os.replace(so + ".tmp", so)
+        lib = ctypes.CDLL(so)
+        lib.pack_launch.restype = None
+        _LIB = lib
+    return _LIB
+
+
+def pack_node_tiles_gpu(tgt, tile_cap, window=32, max_slots=7, seg_cap=None):
+    """-> perm [tile_cap*128] int64 (-1 = padding), slot [tile_cap*128] int32, tile_nodes [tile_cap, max_slots]
+    int32, counts [4] int32 (device: num_tiles, num_segments, overflow, bad degree). No host sync."""
+    assert -1 <= window <= 32 and max_slots <= 8
+    dev = tgt.device
+    tgt = tgt.to(torch.int64).contiguous()
+    E = tgt.numel()
+    # segments <= distinct targets (<= N for a target-grouped list); more -> counts[3] = 2 (error flag)
+    seg_cap = min(E, SMEM_SEGS) if seg_cap is None else min(seg_cap, SMEM_SEGS)
+    st = torch.ones(E, dtype=torch.int64, device=dev)
+    if E > 1:
+        st[1:] = tgt[1:] != tgt[:-1]
+    csum = torch.cumsum(st, 0)
+    seg_start = torch.empty(E + 1, dtype=torch.int32, device=dev)
+    tile_seg = torch.empty(tile_cap, max_slots, dtype=torch.int32, device=dev)
+    counts = torch.zeros(4, dtype=torch.int32, device=dev)
+    perm = torch.empty(tile_cap * MAX_EDGES, dtype=torch.int64, device=dev)
+    slot = torch.empty(tile_cap * MAX_EDGES, dtype=torch.int32, device=dev)
+    tnodes = torch.empty(tile_cap, max_slots, dtype=torch.int32, device=dev)
+    smem = max(16, (seg_cap + 15) // 16 * 16)
+    ts = [tgt, csum, seg_start, tile_seg, counts, perm, slot, tnodes]
+    _lib().pack_launch(*[ctypes.c_void_p(t.data_ptr()) for t in ts], ctypes.c_int(E), ctypes.c_int(tile_cap),
+                       ctypes.c_int(window), ctypes.c_int(max_slots), ctypes.c_int(smem),
+                       ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+    return perm, slot, tnodes, counts
+
+
+def build_csr_nosync(src, tgt, valid, num_nodes):
+    """== node_bwd.build_csr (same per-node edge order, so S3 is bitwise unchanged) without host syncs:
+    eidx has the capacity length (padding entries sorted to the end, beyond ptr[num_nodes])."""
+    out = []
+    for nodes in (src, tgt):
+        key = torch.where(valid, nodes.long(), num_nodes)
+        order = torch.argsort(key, stable=True)
+        cnt = torch.zeros(num_nodes + 1, dtype=torch.int64, device=src.device)
+        cnt.index_add_(0, key, torch.ones_like(key))
+        ptr = torch.zeros(num_nodes + 1, dtype=torch.int64, device=src.device)
+        ptr[1:] = torch.cumsum(cnt[:num_nodes], 0)
+        out += [ptr.to(torch.int32).contiguous(), order.to(torch.int32).contiguous()]
+    return out
+
+
+class GPUTopology:
+    """Packed topology at fixed capacity (tiles, nodes), rebuilt IN PLACE on the GPU without host sync, so
+    every buffer keeps its address (CUDA graphs captured on it stay valid across neighbour-list rebuilds).
+    Keys match fused_block.prepare_topology: pc, padm, padz, slot, tile_nodes, perm, src, tgt, csr, orig,
+    plus counts (device [num_tiles, num_segments, overflow, bad degree])."""
+
+    def __init__(self, tile_cap, node_cap, device, window=32):
+        self.tile_cap, self.node_cap, self.window = tile_cap, node_cap, window
+        self.device = torch.device(device)
+        self.d = None
+
+    def update(self, edge_index):
+        perm, slot, tn, counts = pack_node_tiles_gpu(edge_index[1], self.tile_cap, window=self.window,
+                                                     seg_cap=self.node_cap)
+        padm = perm >= 0
+        pc = perm.clamp_min(0)
+        src = torch.index_select(edge_index[0], 0, pc).masked_fill_(~padm, 0).to(torch.int32)
+        tgt = torch.index_select(edge_index[1], 0, pc).masked_fill_(~padm, 0).to(torch.int32)
+        csr = build_csr_nosync(src, tgt, padm, self.node_cap)
+        new = dict(perm=perm, slot=slot, tile_nodes=tn, counts=counts, padm=padm, padz=~padm, pc=pc,
+                   src=src, tgt=tgt, csr=csr, orig=perm.to(torch.int32))
+        if self.d is None:
+            self.d = new
+        else:   # copy into the existing buffers (stable addresses)
+            for k, v in new.items():
+                if k == "csr":
+                    for a, b in zip(self.d["csr"], v):
+                        a.copy_(b)
+                else:
+                    self.d[k].copy_(v)
+        return self.d
+
+    def check(self):
+        """one host sync: raises if the capacity was exceeded (call once per rebuild, or lazily)"""
+        c = self.d["counts"].tolist()
+        if c[3]:
+            raise ValueError("a target degree exceeds the tile size 128" if c[3] == 1 else
+                             "edges not grouped by target / more target segments than the node capacity")
+        if c[2]:
+            raise OverflowError(f"tile capacity {self.tile_cap} exceeded ({c[0]} tiles needed)")
+        return c
