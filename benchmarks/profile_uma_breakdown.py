@@ -136,7 +136,7 @@ def load_data(name, cutoff):
         pos, z, cell, pbc,
         torch.tensor([n], **lng),
         edge_index,
-        -cell_offsets,
+        cell_offsets,   # fairchem convention (was -cell_offsets: dropped every periodic-image edge)
         torch.tensor([edge_index.shape[1]], **lng),
         torch.zeros(1, **lng),          # charge
         torch.ones(1, **lng),           # spin
