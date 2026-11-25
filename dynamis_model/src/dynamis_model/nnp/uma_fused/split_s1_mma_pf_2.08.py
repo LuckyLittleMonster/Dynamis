@@ -1,0 +1,269 @@
+"""Round-3 S1 with mma.sync tensor cores (design NOTES_BWD R2.11), same interface as split_s1_cu.s1_cu.
+
+One warp = 16 consecutive packed edges (block = 8 warps = one 128-edge tile). The 16 rows form runs of equal
+target node (found with __match_any_sync; a node appearing twice is one "run" = row mask). Per 32-channel chunk q,
+per z-row R (m-block m), per run (node nd):
+    P_m [16 e x 16 pairs] += z_R[16 e x 32 h] . Wt[nd, pairs, R-slice]^T       (B = Wt rows: h contiguous, LDG.32)
+    dz_R[16 e x 32 h]     += Coef_m[16 e x 16 pairs] . Wt[nd, pairs, R-slice]  (B = movmatrix.trans of the same regs)
+A rows of other runs are zeroed (coef / z masked), so every row only sees its own target's Wt.
+Epilogue per (q, R): dzp = dz * act'(zp) -> dh, dsg[gate] += dz * zp; per gate group dgate -> dh.
+dDinv = P (+ ct for m0) after all chunks. FP16 operands, fp32 accumulate, fixed order -> deterministic.
+"""
+import ctypes
+import hashlib
+import os
+import subprocess
+import tempfile
+
+import torch
+
+from dynamis_model.nnp.uma_fused.reference import GATE_IDX, M_PERM
+from dynamis_model.nnp.uma_fused.split_s1 import BLK, LB, LB_START, LB_SUMK, M_ROWS, PAIRS, ROFF, s0_wt_lb
+
+MMA_MINB = int(os.environ.get("S1M_MINB", "0"))
+KK = int(os.environ.get("S1M_KK", "2"))          # 16-channel k-chunks per q iteration (chunk = 16 KK channels)
+NQ = 8 // KK
+M_OF = [0, 0, 0, 1, 1, 1, 1, 2, 2]
+
+
+def _tables():
+    lbs, off, st, goff = [], [], [], []
+    for m in range(3):
+        for p in range(16):
+            if p < len(PAIRS[m]):
+                i, Rp = PAIRS[m][p]
+                lb = LB[M_PERM[Rp]]
+                lo, hi = BLK[lb]
+                lbs.append(LB_START[lb])
+                off.append((i - lo) * LB_SUMK[lb] + ROFF[Rp])
+                st.append((hi - lo) * LB_SUMK[lb])
+                goff.append(i * 9 + M_PERM[Rp])
+            else:
+                lbs.append(0), off.append(0), st.append(0), goff.append(-1)
+    return lbs, off, st, goff
+
+
+def _gen():
+    lbs, off, st, goff = _tables()
+    o = []
+    w = o.append
+    w("#include <cuda_fp16.h>\n#include <cstdint>\n")
+    w("__constant__ int T_LBS[48] = {" + ",".join(map(str, lbs)) + "};\n")
+    w("__constant__ int T_OFF[48] = {" + ",".join(map(str, off)) + "};\n")
+    w("__constant__ int T_STR[48] = {" + ",".join(map(str, st)) + "};\n")
+    w("__constant__ int T_GOFF[48] = {" + ",".join(map(str, goff)) + "};\n")
+    w(r"""
+__device__ __forceinline__ void mma(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t movT(uint32_t a) {
+  uint32_t d; asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(d) : "r"(a)); return d;
+}
+__device__ __forceinline__ uint32_t pk(float a, float b) {
+  __half2 h = __floats2half2_rn(a, b); return *reinterpret_cast<uint32_t*>(&h);
+}
+__device__ __forceinline__ float2 upk(uint32_t u) { return __half22float2(*reinterpret_cast<__half2*>(&u)); }
+__device__ __forceinline__ uint32_t ld32(const __half* p) { return __ldg(reinterpret_cast<const unsigned int*>(p)); }
+__device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
+""")
+    w("__global__ void __launch_bounds__(256" + (f", {MMA_MINB}" if MMA_MINB else "") + ") s1m(const __half* __restrict__ sz, const __half* __restrict__ sg,\n"
+      "  const float* __restrict__ dinv, const int* __restrict__ tgt, const int* __restrict__ orig,\n"
+      "  const __half* __restrict__ wt, const float* __restrict__ ct, __half* __restrict__ dh,\n"
+      "  float* __restrict__ ddinv, int Ep, int N) {\n")
+    w("  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;\n"
+      "  const unsigned F = 0xffffffffu;\n"
+      "  const long e0 = (long)blockIdx.x * 128 + warp * 16;\n  if (e0 >= Ep) return;\n"
+      "  const int tL = tgt[e0 + (lane & 15)];\n  const int oL = orig[e0 + (lane & 15)];\n"
+      "  const int tg = __shfl_sync(F, tL, g), tg8 = __shfl_sync(F, tL, g + 8);\n"
+      "  const unsigned mm = __match_any_sync(F, tL);\n"
+      "  const unsigned leaders = __ballot_sync(F, (__ffs(mm) - 1) == lane) & 0xffffu;\n"
+      "  const int nd0 = __shfl_sync(F, tL, __ffs(leaders) - 1);\n"
+      "  const long eg = e0 + g, eg8 = e0 + g + 8;\n"
+      "  const long zg = (eg >> 7) * (128 * 1152) + (eg & 127) * 8, zg8 = (eg8 >> 7) * (128 * 1152) + (eg8 & 127) * 8;\n"
+      "  const long gg = (eg >> 7) * (128 * 256) + (eg & 127) * 8, gg8 = (eg8 >> 7) * (128 * 256) + (eg8 & 127) * 8;\n")
+    # coef A fragments per m-block: reg j: (row g | g+8) x pairs (2t,2t+1) + 8*(j>=2)
+    for m in range(3):
+        for j in range(4):
+            row = "eg8" if j & 1 else "eg"
+            k = f"{m * 16} + 2 * t + {8 if j >= 2 else 0}"
+            w(f"  uint32_t cf{m}_{j};\n  {{ const int k0 = T_GOFF[{k}], k1 = T_GOFF[{k} + 1];\n"
+              f"    cf{m}_{j} = pk(k0 >= 0 ? __ldg(dinv + {row} * 81 + k0) : 0.f, k1 >= 0 ? __ldg(dinv + {row} * 81 + k1) : 0.f); }}\n")
+    # per (m, pt) Wt pair base / node stride for pair p = 8 pt + g (stride 0 + base -1 marks padding pairs)
+    for m in range(3):
+        for pt in range(2):
+            w(f"  const int wb{m}{pt} = T_GOFF[{m * 16 + pt * 8} + g] >= 0 ? N * T_LBS[{m * 16 + pt * 8} + g] + T_OFF[{m * 16 + pt * 8} + g] : -1;\n"
+              f"  const int ws{m}{pt} = T_STR[{m * 16 + pt * 8} + g];\n")
+            w(f"  float P{m}{pt}[4] = {{0.f, 0.f, 0.f, 0.f}};\n")
+    w("  #pragma unroll 1\n  " + f"for (int q = 0; q < {NQ}; ++q)" + " {\n")
+    w("    " + f"float dsg[{2*KK}][4];" + "\n")
+
+    PF = int(os.environ.get("S1M_PF", "1"))
+
+    def load(R):
+        """issue the loads of z-row R (zp, gate, B of the first run) into q-scope registers"""
+        m = M_OF[R]
+        rr = R - M_ROWS[m][0]
+        gi = None if R == 0 else GATE_IDX[R - 1]
+        w(f"    uint32_t zq{R}[{KK}][4], gq{R}[{KK}][4], Bf{R}[2][{KK}][2];\n")
+        w(f"    #pragma unroll\n    for (int kk = 0; kk < {KK}; ++kk) {{\n"
+          "      #pragma unroll\n      for (int j = 0; j < 4; ++j) {\n"
+          f"        const int h = {16*KK} * q + 16 * kk + 2 * t + (j >= 2 ? 8 : 0);\n"
+          f"        zq{R}[kk][j] = ld32(sz + ((j & 1) ? zg8 : zg) + (({R * 128} + h) >> 3) * 1024 + (h & 7));\n")
+        if R:
+            w(f"        gq{R}[kk][j] = ld32(sg + ((j & 1) ? gg8 : gg) + (({gi * 128} + h) >> 3) * 1024 + (h & 7));\n")
+        w("      }\n    }\n")
+        for pt in range(2):
+            w(f"    {{ const __half* wp = wt + (long)nd0 * ws{m}{pt} + wb{m}{pt} + {rr * 128} + {16*KK} * q + 2 * t;\n"
+              f"      #pragma unroll\n      for (int kk = 0; kk < {KK}; ++kk) {{\n"
+              f"        Bf{R}[{pt}][kk][0] = wb{m}{pt} >= 0 ? ld32(wp + 16 * kk) : 0u;\n"
+              f"        Bf{R}[{pt}][kk][1] = wb{m}{pt} >= 0 ? ld32(wp + 16 * kk + 8) : 0u;\n"
+              "      }\n    }\n")
+
+    def row_body(R):
+        m = M_OF[R]
+        rr = R - M_ROWS[m][0]
+        gi = None if R == 0 else GATE_IDX[R - 1]
+        w(f"    {{ // z-row {R} (m{m}, rr {rr})\n")
+        w(f"      uint32_t za[{KK}][4]; float dz[{2*KK}][4];\n      uint32_t (&zq)[{KK}][4] = zq{R}; uint32_t (&gq)[{KK}][4] = gq{R};\n")
+        w("      #pragma unroll\n      " + f"for (int a = 0; a < {2*KK}; ++a)" + " { dz[a][0] = dz[a][1] = dz[a][2] = dz[a][3] = 0.f; }\n")
+        w("      #pragma unroll\n      " + f"for (int kk = 0; kk < {KK}; ++kk)" + " {\n"
+          "        #pragma unroll\n        for (int j = 0; j < 4; ++j) {\n")
+        if R == 0:
+            w("          const float2 zf = upk(zq[kk][j]); const float2 gf = make_float2(sigm(zf.x), sigm(zf.y));\n")
+        else:
+            w("          const float2 zf = upk(zq[kk][j]), gf = upk(gq[kk][j]);\n")
+        w("          za[kk][j] = pk(zf.x * gf.x, zf.y * gf.y);\n"
+          "        }\n      }\n")
+        w("      unsigned lm = leaders;\n      while (lm) {\n"
+          "        const int b = __ffs(lm) - 1; const bool firstrun = lm == leaders; lm &= lm - 1;\n"
+          "        const int nd = __shfl_sync(F, tL, b);\n"
+          "        const bool r0 = tg == nd, r1 = tg8 == nd;\n"
+          f"        const uint32_t a0 = r0 ? cf{m}_0 : 0u, a1 = r1 ? cf{m}_1 : 0u, a2 = r0 ? cf{m}_2 : 0u, a3 = r1 ? cf{m}_3 : 0u;\n"
+          "        " + f"uint32_t B[2][{KK}][2];" + "\n")
+        w(f"        if (firstrun) {{\n          #pragma unroll\n          for (int kk = 0; kk < {KK}; ++kk) {{ B[0][kk][0] = Bf{R}[0][kk][0]; B[0][kk][1] = Bf{R}[0][kk][1]; B[1][kk][0] = Bf{R}[1][kk][0]; B[1][kk][1] = Bf{R}[1][kk][1]; }}\n        }} else {{\n")
+        for pt in range(2):
+            w(f"        {{ const __half* wp = wt + (long)nd * ws{m}{pt} + wb{m}{pt} + {rr * 128} " + f"+ {16*KK} * q + 2 * t;" + "\n"
+              "          #pragma unroll\n          " + f"for (int kk = 0; kk < {KK}; ++kk)" + " {\n"
+              f"            B[{pt}][kk][0] = wb{m}{pt} >= 0 ? ld32(wp + 16 * kk) : 0u;\n"
+              f"            B[{pt}][kk][1] = wb{m}{pt} >= 0 ? ld32(wp + 16 * kk + 8) : 0u;\n"
+              "          }\n        }\n")
+        w("        }\n")
+        w("        #pragma unroll\n        " + f"for (int kk = 0; kk < {KK}; ++kk)" + " {\n"
+          "          const uint32_t z0 = r0 ? za[kk][0] : 0u, z1 = r1 ? za[kk][1] : 0u, z2 = r0 ? za[kk][2] : 0u, z3 = r1 ? za[kk][3] : 0u;\n"
+          f"          mma(P{m}0, z0, z1, z2, z3, B[0][kk][0], B[0][kk][1]);\n"
+          f"          mma(P{m}1, z0, z1, z2, z3, B[1][kk][0], B[1][kk][1]);\n"
+          "          #pragma unroll\n          for (int hf = 0; hf < 2; ++hf)\n"
+          "            mma(dz[2 * kk + hf], a0, a1, a2, a3, movT(B[0][kk][hf]), movT(B[1][kk][hf]));\n"
+          "        }\n      }\n")
+        # epilogue: dz[2kk+hf][0..1] row g <-> zp[kk][2hf], [2..3] row g8 <-> zp[kk][2hf+1]
+        w("      #pragma unroll\n      " + f"for (int kk = 0; kk < {KK}; ++kk)" + " {\n"
+          "        #pragma unroll\n        for (int hf = 0; hf < 2; ++hf) {\n"
+          "          " + f"const int h = {16*KK} * q + 16 * kk + 8 * hf + 2 * t;\n"
+          "          #pragma unroll\n          for (int rw = 0; rw < 2; ++rw) {\n"
+          "            const float2 z = upk(zq[kk][2 * hf + rw]);\n"
+          "            const float d0 = dz[2 * kk + hf][2 * rw], d1 = dz[2 * kk + hf][2 * rw + 1];\n")
+        if R == 0:
+            w("            const float2 s = make_float2(sigm(z.x), sigm(z.y));\n")
+            w("            const float o0 = d0 * s.x * (1.f + z.x * (1.f - s.x)), o1 = d1 * s.y * (1.f + z.y * (1.f - s.y));\n")
+        else:
+            w("            const float2 s = upk(gq[kk][2 * hf + rw]);\n")
+            w("            const float o0 = d0 * s.x, o1 = d1 * s.y;\n")
+            first = R in (1, 2)
+            if first:
+                w("            dsg[2 * kk + hf][2 * rw] = d0 * z.x; dsg[2 * kk + hf][2 * rw + 1] = d1 * z.y;\n")
+            else:
+                w("            dsg[2 * kk + hf][2 * rw] += d0 * z.x; dsg[2 * kk + hf][2 * rw + 1] += d1 * z.y;\n")
+        w(f"            *reinterpret_cast<uint32_t*>(dh + (rw ? eg8 : eg) * 1408 + {256 + R * 128} + h) = pk(o0, o1);\n"
+          "          }\n        }\n      }\n    }\n")
+
+    def gate_out(gi):
+        w("    #pragma unroll\n    " + f"for (int kk = 0; kk < {KK}; ++kk)" + " {\n"
+          "      #pragma unroll\n      for (int hf = 0; hf < 2; ++hf) {\n"
+          "        " + f"const int h = {16*KK} * q + 16 * kk + 8 * hf + 2 * t;\n"
+          "        #pragma unroll\n        for (int rw = 0; rw < 2; ++rw) {\n"
+          f"          const float2 s = upk(ld32(sg + (rw ? gg8 : gg) + (({gi * 128} + h) >> 3) * 1024 + (h & 7)));\n"
+          "          const float o0 = dsg[2 * kk + hf][2 * rw] * s.x * (1.f - s.x), o1 = dsg[2 * kk + hf][2 * rw + 1] * s.y * (1.f - s.y);\n"
+          f"          *reinterpret_cast<uint32_t*>(dh + (rw ? eg8 : eg) * 1408 + {gi * 128} + h) = pk(o0, o1);\n"
+          "        }\n      }\n    }\n")
+
+    order = [0, 1, 3, 5, "g0", 2, 4, 6, 7, 8, "g1"]
+    rows = [r for r in order if not isinstance(r, str)]
+    if not PF:
+        for r in order:
+            if isinstance(r, str):
+                gate_out(int(r[1]))
+            else:
+                load(r)
+                row_body(r)
+    else:
+        load(rows[0])
+        k = 0
+        for r in order:
+            if isinstance(r, str):
+                gate_out(int(r[1]))
+                continue
+            if k + 1 < len(rows):
+                load(rows[k + 1])
+            row_body(r)
+            k += 1
+    w("  }\n")
+    # dDinv: P{m}{pt}[0..1] row g pairs 8pt+2t,+1 ; [2..3] row g8
+    w("  const int og = __shfl_sync(F, oL, g), og8 = __shfl_sync(F, oL, g + 8);\n")
+    for m in range(3):
+        for pt in range(2):
+            for c in range(4):
+                rw = c >> 1
+                pp = f"{pt * 8} + 2 * t + {c & 1}"
+                eo, nn = ("og8", "tg8") if rw else ("og", "tg")
+                w(f"  {{ const int k = T_GOFF[{m * 16} + {pp}];\n"
+                  f"    if (k >= 0 && {eo} >= 0) ddinv[(long){eo} * 81 + k] = P{m}{pt}[{c}]"
+                  + (f" + __ldg(ct + (long){nn} * 16 + {pp})" if m == 0 else "") + "; }\n")
+    w("}\n\n")
+    w('extern "C" void s1m_launch(const __half* sz, const __half* sg, const float* dinv, const int* tgt, const int* orig,\n'
+      '    const __half* wt, const float* ct, __half* dh, float* ddinv, int Ep, int N, void* stream) {\n'
+      '  s1m<<<(Ep + 127) / 128, 256, 0, (cudaStream_t)stream>>>(sz, sg, dinv, tgt, orig, wt, ct, dh, ddinv, Ep, N);\n}\n')
+    return "".join(o)
+
+
+_LIB = None
+
+
+def _lib():
+    global _LIB
+    if _LIB is None:
+        src = _gen()
+        hsh = hashlib.sha1(src.encode()).hexdigest()[:12]
+        d = os.path.join(tempfile.gettempdir(), f"uma_split_s1_mma_{os.getuid()}")
+        os.makedirs(d, exist_ok=True)
+        so = os.path.join(d, f"s1m_{hsh}.so")
+        if not os.path.exists(so):
+            cu = os.path.join(d, f"s1m_{hsh}.cu")
+            with open(cu, "w") as f:
+                f.write(src)
+            conda = os.environ.get("CONDA_PREFIX", "")
+            inc = ["-I" + os.path.join(conda, "targets", "sbsa-linux", "include")] if conda else []
+            subprocess.check_call(["nvcc", "-O3", "-std=c++17", "-gencode=arch=compute_100a,code=sm_100a", "-shared",
+                                   "-Xcompiler", "-fPIC", "-Xptxas", "-v", *inc, "-o", so + ".tmp", cu],
+                                  stdout=subprocess.DEVNULL, stderr=open(cu + ".log", "w"))
+            os.replace(so + ".tmp", so)
+        lib = ctypes.CDLL(so)
+        lib.s1m_launch.restype = None
+        _LIB = lib
+    return _LIB
+
+
+def s1_mma(s1w, sz, sg, dinv, tgt, dOut, orig, E):
+    """-> dh [Ep, 1408] FP16 row-major, dDinv [E, 81] fp32 (orig order, off-block zero). Same as split_s1_cu.s1_cu."""
+    lib = _lib()
+    dev = dOut.device
+    Ep = tgt.numel()
+    Wt, ct = s0_wt_lb(s1w, dOut)
+    dh = torch.empty(Ep, 1408, device=dev, dtype=torch.float16)
+    ddinv = torch.zeros(E, 81, device=dev, dtype=torch.float32)
+    ts = [sz, sg, dinv, tgt, orig, Wt, ct, dh, ddinv]
+    for t in ts:
+        assert t.is_contiguous()
+    lib.s1m_launch(*[ctypes.c_void_p(t.data_ptr()) for t in ts], ctypes.c_int(Ep), ctypes.c_int(dOut.shape[0]),
+                   ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+    return dh, ddinv
