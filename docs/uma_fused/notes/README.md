@@ -6,3 +6,4 @@ commands and dead ends; paths under `/mnt/home/...`, `logs/` and `Dynamis-wt/` r
 machine and are not part of the repository. Prune or condense before pushing.
 * `NOTES_BIG.md`: single-GPU crash at >= 32k atoms (fairchem Triton + CuTe int32 row offsets, graph memory) -> `pr/uma-large-system-int64`.
 * `NOTES_OVH.md`: single-GPU per-call overhead (chunked packer, W=1 shortcut, AtomicData w/o validation, skin list) -> `pr/uma-call-overhead-skin`.
+* `NOTES_DET.md`: bitwise run-to-run reproducibility of the fused path (fixed rotation angle, column sums, pos_diff op, deterministic gate) -> `pr/uma-deterministic`.

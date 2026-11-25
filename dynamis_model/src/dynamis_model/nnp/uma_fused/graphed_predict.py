@@ -120,8 +120,11 @@ def _balance_masked_batched(emb, target, natoms, batch, mask, start_idx, end_idx
     """fairchem balance_channels_batched with the per-system sums taken over the real atoms only (mask)."""
     out_emb = emb.clone()
     ch = emb[:, 0, start_idx:end_idx]
-    sums = torch.zeros(len(natoms), end_idx - start_idx, device=emb.device, dtype=emb.dtype)
-    sums.index_add_(0, batch, ch * mask.view(-1, 1).to(ch.dtype))
+    if len(natoms) == 1:   # deterministic column sum instead of fp32 atomics (index_add_ into one row; NOTES_DET.md)
+        sums = (ch * mask.view(-1, 1).to(ch.dtype)).sum(0, keepdim=True)
+    else:
+        sums = torch.zeros(len(natoms), end_idx - start_idx, device=emb.device, dtype=emb.dtype)
+        sums.index_add_(0, batch, ch * mask.view(-1, 1).to(ch.dtype))
     tgt = (target - target_offset).unsqueeze(1).expand(-1, end_idx - start_idx)
     corr = (sums - tgt) / natoms.unsqueeze(1)
     out_emb[:, 0, start_idx:end_idx] = ch - corr[batch]
@@ -165,10 +168,14 @@ def install_atom_mask(pred):
 
         def undo_refs(batch, tensor, _er=er, _orig=orig):
             mb = bb._npad_mask_b
-            if mb is None:
+            if mb is None and tensor.shape[0] != 1:
                 return _orig(batch, tensor)
             refs_atom = _er.element_references[batch.atomic_numbers_full]
-            refs_atom = torch.where(mb, refs_atom, torch.zeros_like(refs_atom))
+            if mb is not None:
+                refs_atom = torch.where(mb, refs_atom, torch.zeros_like(refs_atom))
+            if tensor.shape[0] == 1:   # single system: fixed-order sum, not scatter_reduce atomics (NOTES_DET.md)
+                with torch.autocast(refs_atom.device.type, enabled=False):
+                    return tensor + refs_atom.sum().view(1)
             with torch.autocast(refs_atom.device.type, enabled=False):
                 refs = torch.zeros(tensor.shape, dtype=refs_atom.dtype, device=tensor.device).scatter_reduce(
                     0, batch.batch_full, refs_atom, reduce="sum")

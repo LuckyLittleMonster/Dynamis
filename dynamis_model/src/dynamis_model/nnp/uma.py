@@ -101,10 +101,16 @@ def balance_channels_batched(
 
     channels_to_balance_local = emb[:num_local, 0, start_idx:end_idx]
 
-    system_sums = torch.zeros(
-        num_systems, n_channels, device=emb.device, dtype=emb.dtype
-    )
-    system_sums.index_add_(0, batch[:num_local], channels_to_balance_local)
+    if num_systems == 1:
+        # plain column sum: fixed reduction order (index_add_ into one row = fp32 atomics in eager AND under inductor
+        # -> ~1e-7 run-to-run noise after every block, amplified to ~6e-4 in the forces by the TF32/FP16 roundings
+        # downstream; NOTES_DET.md)
+        system_sums = channels_to_balance_local.sum(0, keepdim=True)
+    else:
+        system_sums = torch.zeros(
+            num_systems, n_channels, device=emb.device, dtype=emb.dtype
+        )
+        system_sums.index_add_(0, batch[:num_local], channels_to_balance_local)
 
     if dist.is_initialized() and dist.get_world_size() > 1:
         system_sums = dist_nn.all_reduce(system_sums, op=torch.distributed.ReduceOp.SUM)
@@ -126,6 +132,13 @@ def balance_channels_batched(
     return out_emb
 
 
+# roll angle of the per-edge rotation frame (see DistributedESCNMDBackbone._get_rotmat_and_wigner, NOTES_DET.md):
+# "zero" (default, deterministic) | "random" (fairchem's torch.rand per edge per call)
+_UMA_GAMMA = _os.environ.get("DYNAMIS_UMA_GAMMA", "zero")
+# edge vectors through dynamis::pos_diff (deterministic force accumulation); DYNAMIS_DET_EDGE_VEC=0 -> fairchem's
+_DET_EDGE_VEC = _os.environ.get("DYNAMIS_DET_EDGE_VEC", "1") == "1"
+
+
 @registry.register_model("distributed_escnmd_backbone")
 class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
     def __init__(self, *args, **kwargs):
@@ -143,6 +156,33 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
     def set_profiler(self, profiler):
         """Set profiler for detailed model timing."""
         self.profiler = profiler
+
+    def _get_rotmat_and_wigner(self, edge_distance_vecs):
+        """fairchem draws a RANDOM roll angle gamma per edge on every call (torch.rand in axis_angle_wigner_hybrid /
+        init_edge_rot_euler_angles; meant for SO(2) data augmentation in training). The model is exactly invariant to
+        gamma, but numerically (TF32 / FP16 GEMMs) every call then sees a different per-edge frame: energies / forces
+        change by ~7e-4 rel (forces) from call to call and process to process, for the stock and the fused path
+        (NOTES_DET.md). Dynamis default: gamma = 0 (deterministic frame, bitwise reproducible forces, and forces are
+        the exact gradient of ONE energy surface). DYNAMIS_UMA_GAMMA=random restores fairchem's behaviour."""
+        if _UMA_GAMMA == "random":
+            return super()._get_rotmat_and_wigner(edge_distance_vecs)
+        gamma = edge_distance_vecs.new_zeros(edge_distance_vecs.shape[0])
+        if self.use_quaternion_wigner:
+            from fairchem.core.models.uma.common.quaternion import wigner_d_hybrid as _wh
+            with record_function("obtain rotmat wigner quaternion"):
+                return _wh.axis_angle_wigner_hybrid(
+                    edge_distance_vecs,
+                    self.lmax,
+                    gamma=gamma,
+                    coeffs=self.wigner_data.coeffs,
+                    U_blocks=self.wigner_data.U_blocks,
+                    custom_kernels=self.wigner_data.custom_kernels,
+                )
+        from fairchem.core.models.uma.common.rotation import eulers_to_wigner, init_edge_rot_euler_angles
+        Jd_buffers = [getattr(self, f"Jd_{l}").type(edge_distance_vecs.dtype) for l in range(self.lmax + 1)]
+        _, mbeta, malpha = init_edge_rot_euler_angles(edge_distance_vecs)   # its random roll is discarded
+        wigner = eulers_to_wigner((-gamma, mbeta, malpha), 0, self.lmax, Jd_buffers)
+        return wigner, torch.transpose(wigner, 1, 2).contiguous()
 
     def on_predict_check(self, data) -> None:
         """fairchem's merged-MOLE check compares the composition of THIS call's atoms with the one the model was merged
@@ -320,6 +360,17 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
             self.profiler.start("generate_graph")
         with record_function("generate_graph"):
             graph_dict = self._generate_graph(data_dict)
+            if (_DET_EDGE_VEC and not self.otf_graph and len(data_dict["natoms"]) == 1
+                    and graph_dict["edge_index"] is data_dict["edge_index"]):
+                # same edge vectors as fairchem's external-graph branch, but through dynamis::pos_diff, whose backward
+                # (the forces) is a deterministic sorted accumulation instead of inductor's fp32 atomic scatter
+                # (NOTES_DET.md); fairchem's own vec is then dead code (eliminated under compile)
+                from dynamis_model.nnp.det_ops import pos_diff
+                ei = data_dict["edge_index"]
+                shifts = data_dict["cell_offsets"].to(data_dict["cell"].dtype) @ data_dict["cell"].squeeze(0)
+                vec = pos_diff(data_dict["pos"], ei[0], ei[1]) + shifts
+                graph_dict["edge_distance_vec"] = vec
+                graph_dict["edge_distance"] = torch.linalg.norm(vec, dim=-1, keepdim=False)
         if self.profiler:
             self.profiler.stop("generate_graph")
 
@@ -1108,9 +1159,16 @@ class UMAModel(DynamisModel):
                     pred_output[task_name]
                 ).all(), f"NaNs/Infs found in prediction for task {task_name}.{task.property}"
             if undo_refs and task.element_references is not None:
-                pred_output[task_name] = task.element_references.undo_refs(
-                    data, pred_output[task_name]
-                )
+                er = task.element_references
+                if (len(data.natoms) == 1 and not getattr(er, "_npad", False)   # _npad: graphed_predict's masked
+                        and isinstance(getattr(er, "element_references", None), torch.Tensor)):   # version (same fix)
+                    # single system: plain fixed-order sum (fairchem's scatter_reduce into one row = fp64 atomics,
+                    # ~5e-10 eV run-to-run energy noise; NOTES_DET.md). Same refs (all rows incl. ghosts, as before).
+                    with torch.autocast(er.element_references.device.type, enabled=False):
+                        refs = er.element_references[data["atomic_numbers_full"]].sum().view(1)
+                    pred_output[task_name] = pred_output[task_name] + refs
+                else:
+                    pred_output[task_name] = er.undo_refs(data, pred_output[task_name])
                 ghost_z = data["atomic_numbers_full"][data["num_local"] :]
                 ghost_refs_energy = task.element_references.element_references[
                     ghost_z

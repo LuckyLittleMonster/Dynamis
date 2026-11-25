@@ -97,6 +97,10 @@ def enable_fused(backbone, *, rad_fold=None, cuda_graph="cap", ffn=None, norm=No
     if os.environ.get("FP16_PARTS", "default") not in ("off", "none", "0"):   # default ON; fp16 agent (NOTES_FP16.md): 16-bit non-edge GEMMs + exact l=2 Wigner
         from dynamis_model.nnp.uma_fused.fp16_patches import apply_all
         print(f"fp16 patches: {apply_all(backbone)}", flush=True)
+    if os.environ.get("DYNAMIS_DET_GATE", "1") == "1":
+        # deterministic gate expansion (no atomics in the compiled backward; NOTES_DET.md)
+        from dynamis_model.nnp.det_ops import patch_gate_activations
+        patch_gate_activations(backbone)
     backbone._dynamis_fused = blocks
     return blocks
 
