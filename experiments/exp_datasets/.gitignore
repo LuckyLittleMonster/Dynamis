@@ -9,6 +9,7 @@
 # README.md files stay tracked and keep the layout documented.
 
 *.xyz
+*.npz
 *.pdb
 *.cif
 
