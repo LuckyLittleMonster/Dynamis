@@ -325,7 +325,15 @@ class GraphedPredict:
         else:
             Nn = N
         G = Nn - N        # ghost atoms
-        if self.pad is None:
+        pre = getattr(self, "prepadded", None)   # ovh (NOTES_OVH): caller passes an already padded list of E_cap edges
+        if pre is not None:
+            assert self.pad is not None and G == 0 and E == pre
+            self.E_cap = pre
+            key = self._make_key(data, self.E_cap, Nn)
+            if ep is None or ep != self._pad_ep or key != self.key or self.graph is None or N != self._last_N:
+                edges = {k: data[k] for k in EDGE_KEYS}
+                self._pad_ep = ep
+        elif self.pad is None:
             key = self._make_key(data, E, Nn)
         else:
             if self.E_cap is None or E + G > self.E_cap:     # every ghost gets >= 1 padding self-loop
@@ -349,7 +357,9 @@ class GraphedPredict:
         self.need_local = need       # this rank's own verdict (before the cross-rank agreement), for diagnostics
         if self.agree is not None:
             need = bool(self.agree(need))
-            if need and edges is None and self.pad is not None:    # forced by a peer: (re-)pad for the capture
+            if need and edges is None and self.pad is not None and pre is not None:
+                edges = {k: data[k] for k in EDGE_KEYS}
+            elif need and edges is None and self.pad is not None:    # forced by a peer: (re-)pad for the capture
                 edges = pad_edges(data.edge_index, data.cell_offsets, self._pad_nodes(data, Nn), self.E_cap,
                                   lo=N if G else None)
                 self._pad_ep = ep

@@ -1136,13 +1136,21 @@ class UMAModel(DynamisModel):
         if self.global_rank is None:
             self.global_rank = distributed_state.dist_env.global_rank
 
-        positions = self.exchanger.push(
-            local_mol_info.atom_positions, distributed_state
-        )
+        # ovh (NOTES_OVH.md): one rank -> the exchanger is an identity (Exchanger.feature_push_forward returns its
+        # input); skip the 2 autograd pushes + the dummy-backward force pull (~0.6-1 ms host per call)
+        w1 = (self.fused_graph and distributed_state.dist_env.world_size == 1
+              and _os.environ.get("DYNAMIS_W1_SHORTCUT", "1") == "1")
+        if w1:
+            positions = local_mol_info.atom_positions
+            atom_types = local_mol_info.atom_types.reshape(-1).long()
+        else:
+            positions = self.exchanger.push(
+                local_mol_info.atom_positions, distributed_state
+            )
 
-        atom_types = self.exchanger.push(
-            local_mol_info.atom_types, distributed_state
-        ).long()
+            atom_types = self.exchanger.push(
+                local_mol_info.atom_types, distributed_state
+            ).long()
 
         num_global = global_mol_info.num_atoms
         num_atoms = positions.shape[0]
@@ -1158,9 +1166,30 @@ class UMAModel(DynamisModel):
             real_rows = None      # no pad rows right now
         if real_rows is not None:
             atom_types = atom_types.index_fill(0, pex.pad_rows, 0)
+        skin = float(_os.environ.get("DYNAMIS_UMA_SKIN", "0"))
+        use_skin = self.fused_graph and skin > 0 and real_rows is None and num_local == num_atoms
+        if use_skin:
+            # ovh (NOTES_OVH.md): Verlet skin list, W = 1 whole-call graph only: candidate list (cutoff + skin) rebuilt
+            # only when an atom moved > skin / 2; per call a device-only compaction into a fixed-capacity padded list
+            # (one 3-scalar host read per call instead of radius graph + pad_edges)
+            if getattr(self, "_skin_nl", None) is None:
+                from dynamis_model.nnp.uma_fused.dynamis_fused import SkinNeighborList
+
+                self._skin_nl = SkinNeighborList(
+                    sim_config.cutoff, skin, float(_os.environ.get("DYNAMIS_UMA_GRAPH_PAD", "1.01")))
+            out = None
+            tok = (getattr(self, "_buffers_epoch", 0), num_atoms, num_local)
+            if (w1 and self._graphed is not None and getattr(self, "_skin_tok", None) == tok
+                    and _os.environ.get("DYNAMIS_UMA_SKIN_GRAPH", "1") == "1"):
+                out = self._skin_nl.fast_call(positions, cell, self._graphed, pbc, atom_types)   # prep + 1 sync + replay
+            if out is not None:
+                return (out["energy"] * _EV_PER_A_TO_AMU_A_PER_FS2).detach(), (
+                    out["forces"] * _EV_PER_A_TO_AMU_A_PER_FS2).detach()
+            edge_index, cell_offsets, skin_cap, _ = self._skin_nl(positions, cell, pbc, atom_types)
+            self._skin_tok = tok   # fast path allowed from the next call on (same buffers epoch / atom counts)
         with torch.no_grad():
             pos_g = positions if real_rows is None else positions.index_select(0, real_rows)
-            edge_index, cell_offsets, _ = radius_graph_pbc_cuda(
+            edge_index, cell_offsets, _ = (edge_index, cell_offsets, None) if use_skin else radius_graph_pbc_cuda(
                 data=type(
                     "Data",
                     (object,),
@@ -1194,28 +1223,37 @@ class UMAModel(DynamisModel):
 
         batch = torch.zeros(num_local, dtype=torch.long, device=device)
         datasets = self.dataset
-        num_systems = int(batch.max().item()) + 1
+        num_systems = 1   # batch is all zeros (one system); was int(batch.max().item()) + 1 = a host sync per call
         if charge is None:
             charge = torch.zeros(num_systems, dtype=torch.long, device=device)
         if spin is None:
             spin = torch.ones(num_systems, dtype=torch.long, device=device)
 
-        data = AtomicData(
-            positions,
-            atom_types,
-            cell,
-            pbc,
-            torch.tensor([num_atoms], dtype=torch.long, device=device),
-            edge_index,
-            cell_offsets,   # fairchem convention: vec = pos[e0] - pos[e1] + off @ cell (radius_graph_pbc_cuda uses the same)
-            torch.tensor([edge_index.shape[1]], dtype=torch.long, device=device),
-            charge,
-            spin,
-            torch.zeros(num_atoms, dtype=torch.long, device=device),  # fixed
-            torch.zeros(num_atoms, dtype=torch.long, device=device),  # tags
-            # batch=batch_full,
-            dataset=datasets,
-        )
+        _validate = None
+        if self.fused_graph and _os.environ.get("DYNAMIS_FAST_ATOMICDATA", "1") == "1":
+            # ovh: AtomicData.validate() = 3 host syncs + ~0.3 ms of asserts per call; the tensors built here are
+            # consistent by construction (the graph re-checks shapes / keys at capture)
+            _validate, AtomicData.validate = AtomicData.validate, lambda self: None
+        try:
+            data = AtomicData(
+                positions,
+                atom_types,
+                cell,
+                pbc,
+                torch.tensor([num_atoms], dtype=torch.long, device=device),
+                edge_index,
+                cell_offsets,   # fairchem convention: vec = pos[e0] - pos[e1] + off @ cell (radius_graph_pbc_cuda uses the same)
+                torch.tensor([edge_index.shape[1]], dtype=torch.long, device=device),
+                charge,
+                spin,
+                torch.zeros(num_atoms, dtype=torch.long, device=device),  # fixed
+                torch.zeros(num_atoms, dtype=torch.long, device=device),  # tags
+                # batch=batch_full,
+                dataset=datasets,
+            )
+        finally:
+            if _validate is not None:
+                AtomicData.validate = _validate
         data["num_local"] = num_local
         if prefiltered:
             data["edges_local_only"] = 1
@@ -1235,6 +1273,7 @@ class UMAModel(DynamisModel):
                     _register_graph_teardown(self)
 
                 self._graphed = graphed_uma_call(self)
+            self._graphed.prepadded = skin_cap if use_skin else None
             out = self._graphed(data)   # graph-owned outputs: the products below are fresh tensors
             energy = out["energy"] * _EV_PER_A_TO_AMU_A_PER_FS2
             forces = out["forces"] * _EV_PER_A_TO_AMU_A_PER_FS2
@@ -1243,6 +1282,8 @@ class UMAModel(DynamisModel):
             energy = pred[f"{datasets}_energy"] * _EV_PER_A_TO_AMU_A_PER_FS2
             forces = pred[f"{datasets}_forces"] * _EV_PER_A_TO_AMU_A_PER_FS2
 
+        if w1:
+            return energy.detach(), forces.detach()
         dummy_local = torch.zeros((num_local, 3), device=device, requires_grad=True)
         dummy_full = self.exchanger.push(dummy_local, distributed_state)
         dummy_full.backward(forces)

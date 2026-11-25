@@ -29,6 +29,8 @@ import tempfile
 import torch
 
 MAX_EDGES = 128
+# ovh (NOTES_OVH.md): segments per greedy chunk (0 = the original single-warp greedy, ~2 ms at 16k atoms)
+PACK_CHUNK = int(os.environ.get("DYNAMIS_UMA_PACK_CHUNK", "1024"))
 SMEM_SEGS = 160 * 1024   # max segments staged in shared memory (uint8 lengths)
 
 _SRC = r"""
@@ -134,6 +136,83 @@ extern "C" void pack_launch(const int64_t* tgt, const int64_t* csum, int* seg_st
   fill<<<(unsigned)((np + 255) / 256), 256, 0, s>>>(seg_start, tile_seg, tgt, counts, perm, slot, tile_nodes,
                                                       tile_cap, max_slots);
 }
+
+// ovh (NOTES_OVH.md): chunked greedy. The segment list is cut into chunks of `chunk` consecutive segments; one warp
+// per chunk runs the same greedy (look-ahead window inside the chunk) into a scratch tile list at tile offset lo
+// (a chunk of m segments makes <= m tiles); tiles_gather concatenates the chunks' tiles in chunk order.
+// Result = the single-warp greedy except at chunk boundaries (the window does not cross them).
+__global__ void __launch_bounds__(32) greedy_chunk(const int* __restrict__ seg_start, int* __restrict__ tmp_seg,
+        int* __restrict__ chunk_nt, int* __restrict__ counts, int window, int max_slots, int seg_cap, int chunk) {
+  extern __shared__ uint8_t lens[];
+  const int n = counts[1];
+  const int c = blockIdx.x, lane = threadIdx.x;
+  const int lo = c * chunk;
+  if (n > seg_cap || lo >= n) { if (lane == 0) { chunk_nt[c] = 0; if (c == 0 && n > seg_cap) counts[3] = 2; } return; }
+  const int m = min(n, lo + chunk) - lo;
+  for (int k = lane; k < m; k += 32) {
+    int l = seg_start[lo + k + 1] - seg_start[lo + k];
+    if (l > 128) { counts[3] = 1; l = 128; }
+    lens[k] = (uint8_t)l;
+  }
+  __syncwarp();
+  int head = 0, nt = 0;
+  unsigned long long um = 0;
+  while (true) {
+    while (head < m && (um & 1ull)) { um >>= 1; ++head; }
+    if (head >= m) break;
+    um |= 1ull;
+    int room = 128 - lens[head];
+    int myseg[8];
+    myseg[0] = head;
+    int ns = 1;
+    const int k = 1 + lane;
+    const int ln = (lane < window && head + k < m) ? (int)lens[head + k] : 0;
+    while (ns < max_slots) {
+      const bool ok = ln > 0 && ln <= room && !((um >> k) & 1ull);
+      const unsigned key = ok ? ((unsigned)ln << 8) | (unsigned)(31 - lane) : 0u;
+      const unsigned best = __reduce_max_sync(0xffffffffu, key);
+      if (best == 0u) break;
+      const int bk = 1 + (31 - (int)(best & 0xffu));
+      um |= 1ull << bk;
+      room -= (int)(best >> 8);
+      myseg[ns++] = head + bk;
+    }
+    if (lane < max_slots) tmp_seg[(long)(lo + nt) * max_slots + lane] = lane < ns ? lo + myseg[lane] : -1;
+    ++nt;
+  }
+  if (lane == 0) chunk_nt[c] = nt;
+}
+
+__global__ void tiles_gather(const int* __restrict__ tmp_seg, const int* __restrict__ chunk_nt, int* __restrict__ tile_seg,
+                             int* __restrict__ counts, int tile_cap, int max_slots, int chunk, int nchunks) {
+  const int c = blockIdx.x;
+  int off = 0;
+  for (int j = 0; j < c; ++j) off += chunk_nt[j];
+  const int nt = chunk_nt[c];
+  const long lo = (long)c * chunk;
+  for (int i = threadIdx.x; i < nt * max_slots; i += blockDim.x) {
+    const int t = off + i / max_slots;
+    if (t < tile_cap) tile_seg[(long)t * max_slots + i % max_slots] = tmp_seg[lo * max_slots + i];
+  }
+  if (c == nchunks - 1 && threadIdx.x == 0) {
+    const int tot = off + nt;
+    counts[0] = counts[3] == 2 ? 0 : tot;
+    counts[2] = tot > tile_cap ? 1 : 0;
+  }
+}
+
+extern "C" void pack_launch_chunked(const int64_t* tgt, const int64_t* csum, int* seg_start, int* tile_seg, int* counts,
+                            int64_t* perm, int* slot, int* tile_nodes, int* tmp_seg, int* chunk_nt, int E, int tile_cap,
+                            int window, int max_slots, int seg_cap, int chunk, void* stream) {
+  cudaStream_t s = (cudaStream_t)stream;
+  if (E > 0) seg_scatter<<<(E + 255) / 256, 256, 0, s>>>(tgt, csum, seg_start, counts, E);
+  const int nchunks = (seg_cap + chunk - 1) / chunk;
+  greedy_chunk<<<nchunks, 32, chunk, s>>>(seg_start, tmp_seg, chunk_nt, counts, window, max_slots, seg_cap, chunk);
+  tiles_gather<<<nchunks, 256, 0, s>>>(tmp_seg, chunk_nt, tile_seg, counts, tile_cap, max_slots, chunk, nchunks);
+  long np = (long)tile_cap * 128;
+  fill<<<(unsigned)((np + 255) / 256), 256, 0, s>>>(seg_start, tile_seg, tgt, counts, perm, slot, tile_nodes,
+                                                      tile_cap, max_slots);
+}
 """
 
 _LIB = None
@@ -158,6 +237,7 @@ def _lib():
             os.replace(so + ".tmp", so)
         lib = ctypes.CDLL(so)
         lib.pack_launch.restype = None
+        lib.pack_launch_chunked.restype = None
         _LIB = lib
     return _LIB
 
@@ -181,6 +261,16 @@ def pack_node_tiles_gpu(tgt, tile_cap, window=32, max_slots=7, seg_cap=None):
     perm = torch.empty(tile_cap * MAX_EDGES, dtype=torch.int64, device=dev)
     slot = torch.empty(tile_cap * MAX_EDGES, dtype=torch.int32, device=dev)
     tnodes = torch.empty(tile_cap, max_slots, dtype=torch.int32, device=dev)
+    if PACK_CHUNK > 0 and window >= 0:
+        assert PACK_CHUNK <= 48 * 1024
+        nch = -(-max(seg_cap, 1) // PACK_CHUNK)
+        tmp = torch.empty(nch * PACK_CHUNK, max_slots, dtype=torch.int32, device=dev)
+        cnt = torch.empty(nch, dtype=torch.int32, device=dev)
+        ts = [tgt, csum, seg_start, tile_seg, counts, perm, slot, tnodes, tmp, cnt]
+        _lib().pack_launch_chunked(*[ctypes.c_void_p(t.data_ptr()) for t in ts], ctypes.c_int(E), ctypes.c_int(tile_cap),
+                                   ctypes.c_int(window), ctypes.c_int(max_slots), ctypes.c_int(max(seg_cap, 1)),
+                                   ctypes.c_int(PACK_CHUNK), ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+        return perm, slot, tnodes, counts
     smem = max(16, (seg_cap + 15) // 16 * 16)
     ts = [tgt, csum, seg_start, tile_seg, counts, perm, slot, tnodes]
     _lib().pack_launch(*[ctypes.c_void_p(t.data_ptr()) for t in ts], ctypes.c_int(E), ctypes.c_int(tile_cap),

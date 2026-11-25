@@ -5,3 +5,4 @@ development worktrees. Code comments refer to them by file name (`NOTES_*.md`). 
 commands and dead ends; paths under `/mnt/home/...`, `logs/` and `Dynamis-wt/` refer to the developer's
 machine and are not part of the repository. Prune or condense before pushing.
 * `NOTES_BIG.md`: single-GPU crash at >= 32k atoms (fairchem Triton + CuTe int32 row offsets, graph memory) -> `pr/uma-large-system-int64`.
+* `NOTES_OVH.md`: single-GPU per-call overhead (chunked packer, W=1 shortcut, AtomicData w/o validation, skin list) -> `pr/uma-call-overhead-skin`.
