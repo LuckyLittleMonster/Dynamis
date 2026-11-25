@@ -67,14 +67,16 @@ def test_xyz_velocity_column_aliases(tmp_path, column):
 
 
 def test_xyz_momenta_column_divided_by_mass(tmp_path):
-    """A momenta column holds p = m*v, so it has to be divided back through by
-    each atom's mass to land in atom_velocities."""
+    """A momenta column holds ASE p = m*v in amu*A/t_ase, so it has to be
+    divided back through by each atom's mass and converted to A/fs
+    (times ase.units.fs) to land in atom_velocities."""
     xyz = _two_atom_xyz(tmp_path / "momenta.xyz", "momenta")
 
     env, _, _ = TrajectoryReader.read(str(xyz))
 
+    ase_fs = 0.09822694788464063  # ase.units.fs
     carbon, hydrogen = TORCH_ATOMIC_MASSES[6], TORCH_ATOMIC_MASSES[1]
-    expected = torch.tensor(
+    expected = ase_fs * torch.tensor(
         [
             [0.5 / carbon, 1.5 / carbon, 2.5 / carbon],
             [3.5 / hydrogen, 4.5 / hydrogen, 5.5 / hydrogen],

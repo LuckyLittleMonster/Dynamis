@@ -16,6 +16,13 @@ namespace dynamis_state {
 
 namespace {
 
+// Extended-xyz `momenta` columns follow the ASE convention: amu * A / t_ase,
+// where t_ase = A * sqrt(amu / eV) ~= 10.18 fs is ASE's internal time unit.
+// MolecularInfo stores velocities in A/fs (see write_xyz_frame), so
+// v[A/fs] = p[amu*A/t_ase] / m[amu] * (t_ase per fs). This is ase.units.fs:
+// 1 fs = 0.09822694788464063 t_ase. `vel`/`velocities` columns are already A/fs.
+constexpr double kAseTimeUnitsPerFs = 0.09822694788464063;
+
 // Resolves a possibly-negative frame_index against a known frame count,
 // shared by both the xyz and dynamis read paths.
 int64_t resolve_frame_index(int64_t frame_index, uint64_t frame_count, const std::string &path)
@@ -400,7 +407,7 @@ parse_xyz_block(std::ifstream &xyz_file, const std::string &path, uint64_t block
     std::vector<std::string> tokens = tokenize_xyz_comment(line);
 
     int velocity_index = -1;
-    bool velocity_is_momenta = false; // momenta columns hold p = m*v, not v
+    bool velocity_is_momenta = false; // momenta columns hold ASE p = m*v (amu*A/t_ase)
     uint32_t current_index = 0;
     std::vector<float> cell_values;
     std::vector<uint8_t> pbc_values;
@@ -498,12 +505,20 @@ parse_xyz_block(std::ifstream &xyz_file, const std::string &path, uint64_t block
                 throw std::runtime_error("'" + path + "': malformed velocity in frame " +
                                          std::to_string(block_index) + ": '" + line + "'");
             }
-            // MolecularInfo stores velocities, so a momenta column has to be
-            // divided back through by this atom's mass (v = p / m).
-            float scale = velocity_is_momenta ? 1.0f / it->second.mass : 1.0f;
-            velocities.emplace_back(std::stof(xstr) * scale);
-            velocities.emplace_back(std::stof(ystr) * scale);
-            velocities.emplace_back(std::stof(zstr) * scale);
+            // MolecularInfo stores velocities in A/fs, so an ASE momenta column
+            // (amu*A/t_ase) is divided by this atom's mass and converted from
+            // A/t_ase to A/fs: v = p / m * ase.units.fs.
+            // vel columns are parsed exactly as before (stof, no scaling).
+            if (velocity_is_momenta) {
+                double scale = kAseTimeUnitsPerFs / it->second.mass;
+                velocities.emplace_back(static_cast<float>(std::stod(xstr) * scale));
+                velocities.emplace_back(static_cast<float>(std::stod(ystr) * scale));
+                velocities.emplace_back(static_cast<float>(std::stod(zstr) * scale));
+            } else {
+                velocities.emplace_back(std::stof(xstr));
+                velocities.emplace_back(std::stof(ystr));
+                velocities.emplace_back(std::stof(zstr));
+            }
         }
     }
 
