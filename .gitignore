@@ -224,3 +224,8 @@ CMakeInit.txt
 .skbuild*
 skbuild
 build.ninja
+
+# benchmark job output (benchmarks/slurm_b200)
+benchmarks/logs/
+# local scratch: copied reference code, job-local files
+/tmp/
