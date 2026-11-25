@@ -94,6 +94,28 @@ python -m build --wheel
 
 ---
 
+## Compile cache and reproducibility (UMA)
+
+`UMAModel` (compiled fairchem settings and the fused path) uses a **persistent** inductor cache so that fresh
+processes reuse the same autotuned Triton kernel configs and give bitwise-identical energies / forces
+(`src/dynamis_model/compile_cache.py` has the details):
+
+| env | default | meaning |
+|---|---|---|
+| `TORCHINDUCTOR_CACHE_DIR` | unset | if set (to anything but torch's `/tmp/torchinductor_<user>` default) it is used as is |
+| `DYNAMIS_COMPILE_CACHE_DIR` | `$XDG_CACHE_HOME/dynamis/inductor` (`~/.cache/dynamis/inductor`) | cache directory otherwise |
+| `DYNAMIS_COMPILE_CACHE` | `1` | `0`: leave torch's node-local `/tmp` default (bits then depend on which process autotuned first on that node) |
+| `DYNAMIS_COMPILE_CACHE_SIZE_TAG` | `1` | key the compiled-graph cache entries by the node count (else a 2k run can load a graph compiled for 16k: different code, different bits) |
+| `DYNAMIS_INDUCTOR_DETERMINISTIC` | `0` | `1`: `torch._inductor.config.deterministic` (no measurable cost, but NOT a substitute for the shared cache: cold processes still differed at 2k) |
+| `DYNAMIS_UMA_HEAD_FP64` | `1` | per-atom energy MLP in FP64 (removes the TF32 energy bias of the head, ~-6.8e-5 eV/atom) |
+
+The `*.best_config` files and the `fxgraph/` entries (which bundle their autotuned kernels) decide the bits; they are keyed by the
+kernel source (incl. GPU compute capability / SM count) and the torch build, so one directory can be shared
+(shared file system or copied) between machines with the same GPU model and torch/triton versions. An empty
+directory works; the first compile is just slower.
+
+---
+
 ## Implementing a New Model
 
 Subclass `DynamisModel` and implement `__call__`. The implementation is responsible for:

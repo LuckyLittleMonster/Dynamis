@@ -1,4 +1,10 @@
 from contextlib import nullcontext
+
+# persistent inductor cache (cross-process bitwise reproducibility of autotuned kernels; NOTES_HEADCACHE.md): before
+# fairchem's import, which makes inductor export its /tmp default
+from dynamis_model.compile_cache import configure_compile_cache, set_size_tag
+
+configure_compile_cache()
 import torch
 import torch.distributed as dist
 import torch.distributed.nn.functional as dist_nn
@@ -786,6 +792,45 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
         return new_model
 
 
+class FP64EnergyBlock(nn.Module):
+    """The per-atom energy MLP (fairchem MLP_EFS_Head.energy_block: Linear-SiLU-Linear-SiLU-Linear, [N,128] -> [N,1])
+    evaluated in FP64, returned in the input dtype (NOTES_HEADCACHE.md). Under TF32 (forced by the fused path, and by
+    fairchem's turbo settings) this head alone biases the energy by ~-6.8e-5 eV/atom (-1.09 eV at 16k atoms;
+    NOTES_FP32REF.md); in FP64 the matmuls are DGEMMs, which TF32 never touches: robust to the global
+    allow_tf32 / float32_matmul_precision state, to torch.compile (precision baked at compile time) and to CUDA-graph
+    capture. Weights stay the wrapped module's fp32 parameters (cast per call: 3 tiny casts, no state; works with the
+    later model.to(dtype) and the in-place MOLE merge of the Sequential's layers). Forces: the backward runs in FP64 through the same ops."""
+
+    def __init__(self, inner: nn.Module):
+        super().__init__()
+        self.inner = inner
+
+    def forward(self, x):
+        y = x.to(torch.float64)
+        for m in self.inner:
+            if isinstance(m, nn.Linear):
+                y = torch.nn.functional.linear(
+                    y, m.weight.to(torch.float64), None if m.bias is None else m.bias.to(torch.float64))
+            elif any(True for _ in m.parameters()) or any(True for _ in m.buffers()):
+                # e.g. an unmerged MOLE layer (merge_mole=False): fp64 copies of its tensors for this call
+                pb = {n: t.to(torch.float64) if t.is_floating_point() else t
+                      for n, t in list(m.named_parameters()) + list(m.named_buffers())}
+                y = torch.func.functional_call(m, pb, (y,))
+            else:
+                y = m(y)   # SiLU
+        return y.to(x.dtype)
+
+
+def _install_fp64_energy_head(head) -> bool:
+    eb = getattr(head, "energy_block", None)
+    if isinstance(eb, FP64EnergyBlock) or not isinstance(eb, nn.Sequential):
+        return False
+    # the Linears are still MOLE layers here (UMA checkpoints); the MOLE merge (first predict) replaces them IN PLACE
+    # inside this Sequential -> wrap the Sequential itself, dispatch per layer type at call time
+    head.energy_block = FP64EnergyBlock(eb)
+    return True
+
+
 class MaskedHeadWrapper(nn.Module):
     def __init__(self, original_head):
         super().__init__()
@@ -954,6 +999,7 @@ class UMAModel(DynamisModel):
         """fused: use the fused UMA-s edge blocks (dynamis_model.nnp.uma_fused, FP16 operands / fp32 accumulate,
         CUDA-graph capacity mode) + fairchem kernel patches; None -> env DYNAMIS_UMA_FUSED=1. Forces TF32 settings.
         See dynamis_model/nnp/uma_fused/dynamis_fused.py and NOTES_INTEG_A.md."""
+        configure_compile_cache()   # no-op if done at import (NOTES_HEADCACHE.md)
         if fused is None:
             fused = _os.environ.get("DYNAMIS_UMA_FUSED", "0") == "1"
         self.fused = bool(fused)
@@ -995,6 +1041,12 @@ class UMAModel(DynamisModel):
         self.main_model.output_heads["energyandforcehead"].head = MaskedHeadWrapper(
             self.main_model.output_heads["energyandforcehead"].head
         )
+        # energy head out of TF32 (default; both the stock and the fused path run the head through
+        # MaskedHeadWrapper.original_head.energy_block). DYNAMIS_UMA_HEAD_FP64=0 -> fairchem's head as is.
+        self.head_fp64 = False
+        if _os.environ.get("DYNAMIS_UMA_HEAD_FP64", "1") == "1":
+            self.head_fp64 = _install_fp64_energy_head(
+                self.main_model.output_heads["energyandforcehead"].head.original_head)
 
         self.num_layers = self.main_model.backbone.num_layers
         self.max_feature_dim = max(
@@ -1133,6 +1185,8 @@ class UMAModel(DynamisModel):
         else:
             tf32_context = tf32_context_manager()
 
+        # compile-cache entries keyed by the node count (cross-process reproducibility; NOTES_HEADCACHE.md)
+        set_size_tag(data.pos.shape[0])
         with inference_context, tf32_context:
             output = self.predictor.model(data)
             return self._process_outputs(data, output, undo_refs)
