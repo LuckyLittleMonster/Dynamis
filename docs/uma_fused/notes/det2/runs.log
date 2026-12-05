@@ -1,0 +1,258 @@
+21:40:52 start p0 ch4_2k_mixed 
+21:41:58 end p0 0
+21:42:06 start a1 ch4_2k_mixed 
+21:42:26 start b1 ch4_2k_mixed 
+21:43:11 end a1 0
+21:43:11 start a2 ch4_2k_mixed 
+21:43:29 end b1 0
+21:43:29 start b2 ch4_2k_mixed 
+21:44:20 end a2 0
+21:44:20 start a3 ch4_2k_mixed 
+21:44:36 end b2 0
+21:44:36 start b3 ch4_2k_mixed 
+21:45:27 end a3 0
+21:45:27 start a4 ch4_2k_mixed 
+21:45:40 end b3 0
+21:45:40 start b4 ch4_2k_mixed 
+21:46:34 end a4 0
+21:46:34 start a5 ch4_2k_mixed 
+21:46:39 start c1 ch4_2k_mixed 
+21:46:44 end b4 0
+21:46:44 start b5 ch4_2k_mixed 
+21:46:54 start d1 ch4_2k_mixed 
+21:47:43 end a5 0
+21:47:51 end c1 0
+21:47:51 start c2 ch4_2k_mixed 
+21:47:52 end b5 0
+21:48:06 end d1 0
+21:48:06 start d2 ch4_2k_mixed 
+21:48:57 end c2 0
+21:48:57 start c3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:49:12 end d2 0
+21:49:12 start d3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:50:03 end c3 0
+21:50:03 start c4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:50:17 end d3 0
+21:50:17 start d4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:51:09 end c4 0
+21:51:25 end d4 0
+21:52:35 start e1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:52:45 start f1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:53:45 end e1 0
+21:53:45 start e2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:53:54 end f1 0
+21:53:54 start f2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:54:55 end e2 0
+21:54:55 start e3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:55:01 end f2 0
+21:55:01 start f3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:56:03 end e3 0
+21:56:03 start e4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:56:07 end f3 0
+21:56:07 start f4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:57:12 end e4 0
+21:57:12 start e5 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:57:14 end f4 0
+21:57:14 start f5 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:58:24 end f5 0
+21:58:24 start f6 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:58:25 end e5 0
+21:58:25 start e6 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+21:59:31 end e6 0
+21:59:33 end f6 0
+22:00:52 start g1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:01:00 start h1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:02:02 end g1 0
+22:02:02 start g2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:02:08 end h1 0
+22:02:08 start h2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:03:08 end g2 0
+22:03:08 start g3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:03:13 end h2 0
+22:03:13 start h3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:04:14 end g3 0
+22:04:14 start g4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:04:15 end h3 0
+22:04:15 start h4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:05:22 end g4 0
+22:05:22 end h4 0
+22:06:04 start k1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:06:12 start l1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:07:13 end k1 0
+22:07:13 start k2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:07:19 end l1 0
+22:07:19 start l2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:08:23 end k2 0
+22:08:23 start k3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:08:26 end l2 0
+22:08:26 start l3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:09:31 end k3 0
+22:09:31 start k4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:09:34 end l3 0
+22:09:34 start l4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:10:44 end k4 0
+22:10:44 start k5 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:10:44 end l4 0
+22:10:44 start l5 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:11:56 end l5 0
+22:11:56 start l6 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:11:57 end k5 0
+22:11:57 start k6 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:13:06 end k6 0
+22:13:07 end l6 0
+22:13:32 start m1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:13:40 start n1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:14:32 end m1 0
+22:14:32 start m2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:14:38 end n1 0
+22:14:38 start n2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:15:32 end m2 0
+22:15:32 start m3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:15:36 end n2 0
+22:15:36 start n3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:16:31 end m3 0
+22:16:31 start m4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:16:37 end n3 0
+22:16:37 start n4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:17:37 end m4 0
+22:17:37 start m5 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:17:41 end n4 0
+22:17:41 start n5 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:18:41 end m5 0
+22:18:41 start m6 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:18:43 end n5 0
+22:18:43 start n6 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:19:44 end m6 0
+22:19:45 end n6 0
+22:19:46 start o1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:19:54 start q1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:20:49 end o1 0
+22:20:49 start o2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:20:53 end q1 0
+22:20:53 start q2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:21:48 end o2 0
+22:21:48 start o3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:21:50 end q2 0
+22:21:50 start q3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:22:45 end o3 0
+22:22:45 start o4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:22:46 end q3 0
+22:22:46 start q4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=
+22:23:17 end q4 0
+22:23:18 end o4 0
+22:23:27 start v0 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:25:26 end v0 0
+22:25:33 start V1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:25:38 start W1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:25:43 start X1 ch4_16k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:26:36 end V1 0
+22:26:36 start V2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:26:37 end W1 0
+22:26:37 start W2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:27:36 end V2 0
+22:27:36 start V3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:27:37 end W2 0
+22:27:37 start W3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:27:48 end X1 0
+22:27:48 start X2 ch4_16k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:28:35 end V3 0
+22:28:35 start V4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:28:35 end W3 0
+22:28:35 start W4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:28:44 end X2 0
+22:28:44 start X3 ch4_16k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:29:32 end V4 0
+22:29:32 start V5 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:29:33 end W4 0
+22:29:33 start W5 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:29:41 end X3 0
+22:29:41 start X4 ch4_16k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:30:30 end W5 0
+22:30:30 start W6 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:30:31 end V5 0
+22:30:31 start V6 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:30:39 end X4 0
+22:30:39 start X5 ch4_16k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:31:27 end V6 0
+22:31:27 start V7 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:31:28 end W6 0
+22:31:28 start W7 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:31:38 end X5 0
+22:32:22 end V7 0
+22:32:22 start V8 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:32:23 end W7 0
+22:32:23 start W8 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:33:20 end V8 0
+22:33:20 start V9 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:33:20 end W8 0
+22:33:20 start W9 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:34:16 end V9 0
+22:34:16 start V10 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:34:16 end W9 0
+22:34:16 start W10 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:35:12 end W10 0
+22:35:12 end V10 0
+22:35:21 bench start t2k_off_a 2k rblock=0
+22:36:28 bench end t2k_off_a
+22:36:28 bench start t2k_on_a 2k rblock=1
+22:37:30 bench end t2k_on_a
+22:37:30 bench start t16k_off_a 16k rblock=0
+22:38:42 bench end t16k_off_a
+22:38:42 bench start t16k_on_a 16k rblock=1
+22:39:51 bench end t16k_on_a
+22:39:51 bench start t2k_off_b 2k rblock=0
+22:40:58 bench end t2k_off_b
+22:40:58 bench start t2k_on_b 2k rblock=1
+22:42:03 bench end t2k_on_b
+22:42:03 bench start t16k_off_b 16k rblock=0
+22:43:12 bench end t16k_off_b
+22:43:12 bench start t16k_on_b 16k rblock=1
+22:44:21 bench end t16k_on_b
+22:44:24 start D1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache
+22:44:29 start E1 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache
+22:45:26 end D1 0
+22:45:26 start D2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache
+22:45:27 end E1 0
+22:45:27 start E2 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache
+22:46:24 end D2 0
+22:46:24 start D3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache
+22:46:25 end E2 0
+22:46:25 start E3 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache
+22:47:23 end E3 0
+22:47:23 start E4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache
+22:47:24 end D3 0
+22:47:24 start D4 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache
+22:48:20 end E4 0
+22:48:20 start E5 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache
+22:48:21 end D4 0
+22:48:21 start D5 ch4_2k_mixed DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache
+22:49:20 end E5 0
+22:49:21 end D5 0
+22:49:37 bench start t2k_off_c 2k rblock=0
+22:50:43 bench end t2k_off_c
+22:50:43 bench start t2k_on_c 2k rblock=1
+22:51:47 bench end t2k_on_c
+22:51:47 bench start t2k_det_c 2k rblock=det
+22:52:52 bench end t2k_det_c
+22:52:52 bench start t2k_off_d 2k rblock=0
+22:54:00 bench end t2k_off_d
+22:54:00 bench start t2k_on_d 2k rblock=1
+22:55:07 bench end t2k_on_d
+22:55:07 bench start t2k_det_d 2k rblock=det
+22:56:10 bench end t2k_det_d
+22:56:10 bench start t16k_det_a 16k rblock=det
+22:58:19 bench end t16k_det_a
+22:58:27 start S0 ch4_2k_splited DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:59:25 end S0 0
+22:59:25 start S1 ch4_2k_splited DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+22:59:30 start T1 ch4_2k_splited DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+23:00:21 end S1 0
+23:00:21 start S2 ch4_2k_splited DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+23:00:26 end T1 0
+23:00:26 start T2 ch4_2k_splited DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+23:01:19 end S2 0
+23:01:19 start S3 ch4_2k_splited DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+23:01:23 end T2 0
+23:01:23 start T3 ch4_2k_splited DETALG= BLAS= CWC= CACHE=/mnt/home/hqin1/git/Dynamis-wt/det2/logs/det2/cache_v2
+23:02:16 end S3 0
+23:02:18 end T3 0
